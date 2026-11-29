@@ -1193,7 +1193,8 @@ def handle_api(
             if not raw_path or not state.is_path_allowed(raw_path):
                 return _json_resp(403, {"error": "許可されていないフォルダです"})
             target = Path(raw_path).resolve()
-            if not target.exists():
+            # Folders only: os.startfile on a file would execute it (e.g. an uploaded .bat)
+            if not target.is_dir():
                 return _json_resp(404, {"error": "フォルダが見つかりません"})
             if sys.platform.startswith("win"):
                 os.startfile(str(target))  # type: ignore[attr-defined]

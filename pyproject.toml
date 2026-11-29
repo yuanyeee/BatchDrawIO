@@ -12,3 +12,9 @@ dependencies = []
 
 [project.scripts]
 batchdrawio = "batchdrawio.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["batchdrawio*"]
+
+[tool.setuptools.package-data]
+"batchdrawio.gui" = ["static/*"]

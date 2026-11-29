@@ -97,11 +97,36 @@ python -m batchdrawio gen-demo --out demo_1200 --nets 40 --jobs-per-net 30
 | `--format` | 出力形式（`drawio` / `mermaid` / `both`） | `both` |
 | `--split-by` | draw.io分割単位（`single` / `group` / `net`） | `single` |
 | `--hide-recovery` | リカバリージョブおよび異常時エッジを非表示にする | 無効 |
+| `--exclude-old-master` | A-AUTOの旧マスタ（`(*)`）行を除外する | 無効 |
 | `--max-nodes` | Mermaid L2図の1ブロックあたり最大ノード数（超過時は自動分割） | `500` |
 | `--encoding` | 入力文字コード（`auto` / `cp932` / `utf-8` / `utf-8-sig`） | `auto` |
 | `--emit-ir` | 統一中間表現 `ir.json` を出力する | 無効 |
 | `--emit-ledger` | Google Sheets/Excel用台帳 `ledger.csv` を出力する | 無効 |
 | `--emit-da` | JP1/AJS3-DA投入用 `jp1_da/da_definitions.xlsx` と `.csv` を出力する | 無効 |
+
+### `diff` オプション
+
+| オプション | 説明 | デフォルト |
+| :--- | :--- | :--- |
+| `--old` / `--new` | 比較する旧／新環境の `ir.json` | 必須 |
+| `--id-map` | `old_id,new_id` 形式のID対照CSV（名称変更があるノードの突き合わせ用） | なし |
+| `--out` | 差分レポート出力ディレクトリ | 必須 |
+
+### `gui` オプション
+
+| オプション | 説明 | デフォルト |
+| :--- | :--- | :--- |
+| `--port` | 待受ポート番号（使用中の場合は空きポートを自動割当） | `8765` |
+| `--no-browser` | 起動時にブラウザを自動で開かない | 無効 |
+
+---
+
+## pip でのインストール（任意）
+
+```powershell
+pip install .
+batchdrawio --help
+```
 
 ---
 

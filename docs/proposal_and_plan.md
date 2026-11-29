@@ -305,7 +305,7 @@ Mermaidは自動レイアウト（Dagre / ELK）を備えるため、実装コ�
 | 対象 | 公開マニュアル調査で確認した主要仕様 | BatchDrawIOでの対応 |
 | :--- | :--- | :--- |
 | **JP1/AJS3 (`ajsprint -a`)** | ・`unit=名称,...; { ... }` による階層ブロック<br>・`ty=` 種別（`g`/`mg`, `n`/`rm`, `j`/`pj`/`qj`, `rn`/`rj`/`rp`, `flwj`/`evwj`/`jdj`/`orj`/`nc` 等）<br>・`el=名称,種別,+H +V;`（GUI座標は `+240+144` / `+80 +48` 等の表記揺れあり）<br>・`ar=(f=先行,t=後続[,seq\|con\|c]);`<br>・跨ネット連携：`eun=`（待ち合わせ対象）、`ncr=`（ジョブネットコネクタ接続先） | ・すべての `ty=` コードおよび `el=` 座標表記揺れを正規表現で吸収<br>・`eun=` / `ncr=` を `CROSS_NET` エッジとして抽出しL1マクロ図へ反映<br>・スコープ外参照は `EXTERNAL` 仮想ノードを自動生成し結線切れを防止 |
-| **A-AUTO（マスターCSV）** | ・製品バージョン（A-AUTO 50 / Ver.7・8 / `mastercsv`）や出力画面によりCSVヘッダ項目名・並び順・文字コード（Shift-JIS/UTF-8）が異なる | ・**JSONカラムマッピング設定**（[aauto_mapping.default.json](file:///d:/Work/GitHub/BatchDrawIO/samples/aauto_mapping.default.json)）を採用し、英語・日本語ヘッダをコード改修なしで吸収<br>・`utf-8-sig` → `cp932` → `cp932(replace)` の自動文字コード判定を実装 |
+| **A-AUTO（マスターCSV）** | ・製品バージョン（A-AUTO 50 / Ver.7・8 / `mastercsv`）や出力画面によりCSVヘッダ項目名・並び順・文字コード（Shift-JIS/UTF-8）が異なる | ・**JSONカラムマッピング設定**（[aauto_mapping.default.json](../samples/aauto_mapping.default.json)）を採用し、英語・日本語ヘッダをコード改修なしで吸収<br>・`utf-8-sig` → `cp932` → `cp932(replace)` の自動文字コード判定を実装 |
 
 ### 7.2 1,000ジョブ以上規模・社内環境・AI可読性への対応
 
@@ -321,12 +321,12 @@ Mermaidは自動レイアウト（Dagre / ELK）を備えるため、実装コ�
 
 ### 7.3 プロトタイプ実装と検証状況（Phase 0 完了）
 
-- **パッケージ**: `batchdrawio/`（[README.md](file:///d:/Work/GitHub/BatchDrawIO/README.md) 参照）
+- **パッケージ**: `batchdrawio/`（[README.md](../README.md) 参照）
 - **JP1/AJS3 - Definition Assistant (DA) 双方向対応**:
-  - **DA Excel 読み込み (`--source jp1-da`)**: マクロ付きテンプレート（`.xlsm` / `.xlsx`）およびCSVから2段ヘッダ・セル内改行（`Alt+Enter`）複数先行・位置座標（`1〜100`）・待ち合わせ/コネクタを解析して図面化・Diff可能（[jp1_da.py](file:///d:/Work/GitHub/BatchDrawIO/batchdrawio/parsers/jp1_da.py)）。
-  - **DA投入用Excel生成 (`--emit-da`)**: A-AUTO CSV等からDA形式準拠の `da_definitions.xlsx` / `da_definitions.csv`（`区分=一括`、自動座標、`Alt+Enter`改行、ユニット名30バイト超過警告付き）を自動生成（[jp1_da_exporter.py](file:///d:/Work/GitHub/BatchDrawIO/batchdrawio/renderers/jp1_da_exporter.py)）。
-  - **DA設定・運用ガイド**: `ajs2da.conf` 設定、インポート(`F1`)/エクスポート(`F4`)、Excel操作禁止事項を [jp1_da_guide.md](file:///d:/Work/GitHub/BatchDrawIO/docs/jp1_da_guide.md) に整備済み。
-- **サンプル定義**: [jp1_sample.ajs](file:///d:/Work/GitHub/BatchDrawIO/samples/jp1_sample.ajs), [jp1_da_sample.xlsx](file:///d:/Work/GitHub/BatchDrawIO/samples/jp1_da_sample.xlsx), [aauto_networks.csv](file:///d:/Work/GitHub/BatchDrawIO/samples/aauto_networks.csv), [aauto_jobs.csv](file:///d:/Work/GitHub/BatchDrawIO/samples/aauto_jobs.csv)
-- **GUI設計・実装計画**: 非エンジニア向けのローカルWeb UI（変換・トポロジー探索・新旧Diff・DA検証）の設計および段階的実装計画を [gui_design_and_plan.md](file:///d:/Work/GitHub/BatchDrawIO/docs/gui_design_and_plan.md) に策定済み。
+  - **DA Excel 読み込み (`--source jp1-da`)**: マクロ付きテンプレート（`.xlsm` / `.xlsx`）およびCSVから2段ヘッダ・セル内改行（`Alt+Enter`）複数先行・位置座標（`1〜100`）・待ち合わせ/コネクタを解析して図面化・Diff可能（[jp1_da.py](../batchdrawio/parsers/jp1_da.py)）。
+  - **DA投入用Excel生成 (`--emit-da`)**: A-AUTO CSV等からDA形式準拠の `da_definitions.xlsx` / `da_definitions.csv`（`区分=一括`、自動座標、`Alt+Enter`改行、ユニット名30バイト超過警告付き）を自動生成（[jp1_da_exporter.py](../batchdrawio/renderers/jp1_da_exporter.py)）。
+  - **DA設定・運用ガイド**: `ajs2da.conf` 設定、インポート(`F1`)/エクスポート(`F4`)、Excel操作禁止事項を [jp1_da_guide.md](jp1_da_guide.md) に整備済み。
+- **サンプル定義**: [jp1_sample.ajs](../samples/jp1_sample.ajs), [jp1_da_sample.xlsx](../samples/jp1_da_sample.xlsx), [aauto_networks.csv](../samples/aauto_networks.csv), [aauto_jobs.csv](../samples/aauto_jobs.csv)
+- **GUI設計・実装計画**: 非エンジニア向けのローカルWeb UI（変換・トポロジー探索・新旧Diff・DA検証）の設計および段階的実装計画を [gui_design_and_plan.md](gui_design_and_plan.md) に策定済み。
 - **次のステップ（Phase 1 移行調査への接続）**:
   - 実環境からA-AUTOマスターCSV（またはJP1 `ajsprint` / DA Excel）を1業務グループ分エクスポートして投入し、必要であれば `aauto_mapping.default.json` に実環境のヘッダ名を追記するだけで全量棚卸し・可視化・Google Sheets台帳化・DA投入用Excel生成を開始できる。

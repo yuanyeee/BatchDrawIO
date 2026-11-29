@@ -3,7 +3,7 @@
 **対象プロジェクト**: BatchDrawIO（A-AUTO / JP1 ジョブ定義解析・可視化・移行支援基盤）  
 **作成日**: 2026年11月29日  
 **文書種別**: GUIアーキテクチャ設計書 兼 段階的実装計画書  
-**関連文書**: [proposal_and_plan.md](file:///d:/Work/GitHub/BatchDrawIO/docs/proposal_and_plan.md) / [jp1_da_guide.md](file:///d:/Work/GitHub/BatchDrawIO/docs/jp1_da_guide.md) / [README.md](file:///d:/Work/GitHub/BatchDrawIO/README.md)
+**関連文書**: [proposal_and_plan.md](proposal_and_plan.md) / [jp1_da_guide.md](jp1_da_guide.md) / [README.md](../README.md)
 
 ---
 
@@ -222,6 +222,6 @@ BatchDrawIO/
 
 2026年11月29日、案A（ローカルWeb UI ＋ Embeddable Python配布対応 ＋ 第5「使い方・ガイド」タブ＆サンプル即体験）として **GUI Phase 1〜3 を一括実装・検証完了** した。
 
-- **起動方法**: [start_gui.bat](file:///d:/Work/GitHub/BatchDrawIO/start_gui.bat) のダブルクリック、または `python -m batchdrawio gui`
-- **配布パッケージ生成**: [build_dist.ps1](file:///d:/Work/GitHub/BatchDrawIO/scripts/build_dist.ps1)（`-Mode embed` / `-Mode pyinstaller`）
-- **自動テスト**: [test_gui_api.py](file:///d:/Work/GitHub/BatchDrawIO/tests/test_gui_api.py) により、認証・CSP・アップロード・変換・1,200ジョブ応答・影響範囲トレース・Diff・DA警告検証を自動検証済み。
+- **起動方法**: [start_gui.bat](../start_gui.bat) のダブルクリック、または `python -m batchdrawio gui`
+- **配布パッケージ生成**: [build_dist.ps1](../scripts/build_dist.ps1)（`-Mode embed` / `-Mode pyinstaller`）
+- **自動テスト**: [test_gui_api.py](../tests/test_gui_api.py) により、認証・CSP・アップロード・変換・1,200ジョブ応答・影響範囲トレース・Diff・DA警告検証を自動検証済み。

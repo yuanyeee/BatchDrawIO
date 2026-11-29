@@ -204,6 +204,10 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         st_bad, _, _ = self._req("GET", f"/api/download?path={bad_path}")
         self.assertEqual(st_bad, 403)
 
+        # open-folder must refuse files (os.startfile would execute them)
+        st_file, _, _ = self._req("POST", "/api/open-folder", {"path": up["path"]})
+        self.assertEqual(st_file, 404)
+
     def test_diff_and_da_preview(self) -> None:
         diff = self._json("POST", "/api/diff", {
             "old": {"mode": "sample", "sample": "aauto"},
