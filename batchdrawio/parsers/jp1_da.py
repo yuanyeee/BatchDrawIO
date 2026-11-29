@@ -11,7 +11,7 @@ from typing import Optional
 
 from batchdrawio.encoding_utils import read_text_safe
 from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, NodeType
-from batchdrawio.parsers.jp1_ajsprint import map_jp1_ty
+from batchdrawio.parsers.jp1_ajsprint import describe_jp1_ty, map_jp1_ty
 from batchdrawio.xlsx_utils import read_xlsx_rows
 
 DEFAULT_DA_MAPPING: dict[str, list[str]] = {
@@ -33,6 +33,30 @@ DEFAULT_DA_MAPPING: dict[str, list[str]] = {
     "schedule": ["開始時刻", "スケジュール", "schedule"],
     "wait_units": ["待ち合わせ対象ユニット名", "待ち合わせ対象ユニット", "待ち合わせ対象", "eun", "wait_units"],
     "connector_target": ["接続先のジョブネット名", "接続先ジョブネット名", "接続先ルートジョブネット", "ncr", "connector_target"],
+    "owner": ["所有者", "owner"],
+    "resource_group": ["JP1資源グループ", "資源グループ", "resource_group"],
+    "hold": ["保留", "hold"],
+    "cycle": ["処理サイクル", "サイクル", "処理サイクル/サイクル", "cycle"],
+    "end_delay": ["終了遅延監視", "終了遅延", "end_delay"],
+    "warn_threshold": ["警告しきい値", "warn_threshold"],
+    "abn_threshold": ["異常しきい値", "abn_threshold"],
+    "updated_at": ["最終更新日時", "更新日時", "updated_at"],
+}
+
+_DA_FIELD_SKIP_HEADERS = {
+    "ユニット名",
+    "上位ユニット完全名",
+    "ユニット種別",
+    "コメント",
+    "先行",
+    "先行ユニット名",
+    "接続種別",
+    "unit_name",
+    "parent_path",
+    "unit_type",
+    "comment",
+    "preceding",
+    "conn_type",
 }
 
 _SPLIT_PREC_RE = re.compile(r"[\r\n;,]+")
@@ -57,8 +81,10 @@ def _load_da_mapping(mapping_path: Optional[str | Path]) -> dict[str, list[str]]
     return merged
 
 
-def _detect_header_and_rows(raw_rows: list[list[str]]) -> tuple[list[str], list[list[str]]]:
-    """Detect 1-, 2-, or 3-row DA template headers around the row containing `ユニット名`."""
+def _detect_header_with_sections(
+    raw_rows: list[list[str]],
+) -> tuple[list[str], list[str], list[str], list[list[str]]]:
+    """Detect 1-, 2-, or 3-row DA template headers and return (headers, sections, display_labels, data_rows)."""
     header_idx = 0
     unit_col = -1
     for idx, row in enumerate(raw_rows[:40]):
@@ -88,11 +114,16 @@ def _detect_header_and_rows(raw_rows: list[list[str]]) -> tuple[list[str], list[
         sub_row = [_norm_hdr(c) for c in raw_rows[header_idx + 1]]
         width = max(len(base_row), len(sub_row), len(top_row))
         headers: list[str] = []
+        sections: list[str] = []
+        display_labels: list[str] = []
         last_parent = ""
+        cur_top = ""
         for c_idx in range(width):
             b_val = base_row[c_idx] if c_idx < len(base_row) else ""
             s_val = sub_row[c_idx] if c_idx < len(sub_row) else ""
             t_val = top_row[c_idx] if c_idx < len(top_row) else ""
+            if t_val:
+                cur_top = t_val
             if b_val:
                 last_parent = b_val
             if s_val:
@@ -100,12 +131,20 @@ def _detect_header_and_rows(raw_rows: list[list[str]]) -> tuple[list[str], list[
                     headers.append(f"{last_parent}/{s_val}")
                 else:
                     headers.append(s_val)
+                if last_parent and last_parent != s_val:
+                    display_labels.append(f"{last_parent} / {s_val}")
+                else:
+                    display_labels.append(s_val)
             elif b_val:
                 headers.append(b_val)
+                display_labels.append(b_val)
+                last_parent = ""
             else:
                 last_parent = ""
                 headers.append(t_val)
-        return headers, raw_rows[header_idx + 2 :]
+                display_labels.append(t_val)
+            sections.append(cur_top if (t_val or b_val or s_val) else "")
+        return headers, sections, display_labels, raw_rows[header_idx + 2 :]
 
     # 2-row header mode: parent row is header_idx - 1 (e.g. BatchDrawIO exported DA format)
     parent_row: list[str] = []
@@ -124,14 +163,25 @@ def _detect_header_and_rows(raw_rows: list[list[str]]) -> tuple[list[str], list[
                 parent_row.append("")
 
     headers = []
+    sections = []
+    display_labels = []
     for c_idx, child_val in enumerate(base_row):
         p_val = parent_row[c_idx] if c_idx < len(parent_row) else ""
         if p_val and child_val in _SUBHEADER_TOKENS:
             headers.append(f"{p_val}/{child_val}")
+            display_labels.append(f"{p_val} / {child_val}")
         else:
             headers.append(child_val)
+            display_labels.append(child_val)
+        sections.append("")
 
-    return headers, raw_rows[header_idx + 1 :]
+    return headers, sections, display_labels, raw_rows[header_idx + 1 :]
+
+
+def _detect_header_and_rows(raw_rows: list[list[str]]) -> tuple[list[str], list[list[str]]]:
+    """Detect 1-, 2-, or 3-row DA template headers around the row containing `ユニット名`."""
+    headers, _sections, _display_labels, data_rows = _detect_header_with_sections(raw_rows)
+    return headers, data_rows
 
 
 def _resolve_columns(headers: list[str], mapping: dict[str, list[str]]) -> dict[str, int]:
@@ -190,7 +240,7 @@ def parse_jp1_da(
         return JobGraph(source_system="jp1-da")
 
     mapping = _load_da_mapping(mapping_path)
-    headers, data_rows = _detect_header_and_rows(raw_rows)
+    headers, sections, display_labels, data_rows = _detect_header_with_sections(raw_rows)
     col_idx = _resolve_columns(headers, mapping)
 
     graph = JobGraph(source_system="jp1-da")
@@ -248,7 +298,19 @@ def parse_jp1_da(
         else:
             full_cmd = cmd_val or watch_val
 
-        meta = {
+        da_fields: list[dict[str, str]] = []
+        for c_idx, raw_val in enumerate(row):
+            val = raw_val.strip()
+            if not val:
+                continue
+            hdr = headers[c_idx] if c_idx < len(headers) else ""
+            disp = display_labels[c_idx] if c_idx < len(display_labels) else hdr
+            if hdr in _DA_FIELD_SKIP_HEADERS or disp in _DA_FIELD_SKIP_HEADERS:
+                continue
+            sec = sections[c_idx] if c_idx < len(sections) else ""
+            da_fields.append({"section": sec, "label": disp or f"Col{c_idx + 1}", "value": val})
+
+        meta: dict[str, object] = {
             "jp1_ty": ty_code,
             "jp1_path": full_id,
             "da_action": action,
@@ -261,6 +323,26 @@ def parse_jp1_da(
             "da_size_x": _parse_int_opt(_cell(row, col_idx, "size_x")),
             "da_size_y": _parse_int_opt(_cell(row, col_idx, "size_y")),
         }
+        ty_desc = describe_jp1_ty(ty_code)
+        if ty_desc:
+            meta["ty_desc"] = ty_desc
+        for extra_key in (
+            "params",
+            "watch_file",
+            "owner",
+            "resource_group",
+            "hold",
+            "cycle",
+            "end_delay",
+            "warn_threshold",
+            "abn_threshold",
+            "updated_at",
+        ):
+            extra_val = _cell(row, col_idx, extra_key)
+            if extra_val:
+                meta[extra_key] = extra_val
+        if da_fields:
+            meta["da_fields"] = da_fields
 
         graph.add_node(
             JobNode(

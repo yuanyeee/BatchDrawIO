@@ -592,6 +592,95 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             self.assertIn("旧マスタ(*)", ledger)
             self.assertIn("削除まち", ledger)
 
+    def test_jp1_da_full_metadata_and_drawio_exclusion(self) -> None:
+        from batchdrawio.parsers.jp1_da import _detect_header_and_rows
+
+        rows = [
+            ["", "", "", "", "属性情報", "", "", "位置・サイズ", "", "コマンド定義情報", "", "", "", "", "スケジュール定義情報", ""],
+            ["区分", "ユニット名", "上位ユニット完全名", "ユニット種別", "所有者", "JP1資源グループ", "保留", "位置情報", "位置情報", "実行ファイル名", "パラメーター", "標準出力ファイル名", "標準エラー出力ファイル名", "異常しきい値", "開始日", "最終更新日時"],
+            ["", "", "", "", "", "", "", "横", "縦", "", "", "ファイル名", "ファイル名", "", "種別", ""],
+            ["追加", "NET01", "/", "n", "admin01", "RGP_PRD", "n", "1", "1", "", "", "", "", "", "スケジュール日時", "2026-11-29 10:00"],
+            ["追加", "JOB01", "/NET01", "pj", "admin01", "RGP_PRD", "n", "1", "1", "H:\\bat\\run.bat", "/mode=prod", "out.log", "err.log", "4", "", ""],
+        ]
+        hdrs_compat, data_compat = _detect_header_and_rows(rows)
+        self.assertEqual(len(data_compat), 2)
+        self.assertIn("ユニット名", hdrs_compat)
+
+        csv_text = "\n".join(",".join(r) for r in rows)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src = tmp_path / "jp1_da_full.csv"
+            src.write_text(csv_text, encoding="utf-8-sig")
+
+            g = parse_jp1_da(src)
+            job = g.nodes["/NET01/JOB01"]
+            self.assertEqual(job.metadata.get("ty_desc"), "PCジョブ")
+            self.assertEqual(job.metadata.get("owner"), "admin01")
+            self.assertEqual(job.metadata.get("resource_group"), "RGP_PRD")
+            self.assertEqual(job.metadata.get("hold"), "n")
+            self.assertEqual(job.metadata.get("params"), "/mode=prod")
+            self.assertEqual(job.metadata.get("abn_threshold"), "4")
+
+            da_fields = job.metadata.get("da_fields") or []
+            labels_vals = [(f["label"], f["value"], f["section"]) for f in da_fields]
+            self.assertIn(("標準出力ファイル名 / ファイル名", "out.log", "コマンド定義情報"), labels_vals)
+            self.assertIn(("標準エラー出力ファイル名 / ファイル名", "err.log", "コマンド定義情報"), labels_vals)
+            self.assertIn(("位置情報 / 横", "1", "位置・サイズ"), labels_vals)
+            self.assertNotIn("ユニット名", [f["label"] for f in da_fields])
+            self.assertNotIn("上位ユニット完全名", [f["label"] for f in da_fields])
+
+            net = g.nodes["/NET01"]
+            net_labels = [(f["label"], f["value"]) for f in (net.metadata.get("da_fields") or [])]
+            self.assertIn(("開始日 / 種別", "スケジュール日時"), net_labels)
+            self.assertIn(("最終更新日時", "2026-11-29 10:00"), net_labels)
+
+            d_files = render_drawio(g, tmp_path / "out", split_by="single")
+            xml_txt = d_files[0].read_text(encoding="utf-8")
+            self.assertNotIn("da_fields=", xml_txt)
+
+    def test_jp1_ajsprint_extended_attrs_and_ty_desc(self) -> None:
+        ajs_text = """
+unit=ROOT,,;
+{
+  ty=n;
+  cm="Root Net";
+  st=01:00;
+  cy=(1,d);
+  ha=n;
+  el=J1,pj,+240,+144;
+  unit=J1,,;
+  {
+    ty=pj;
+    cm="PC Job One";
+    te="C:\\\\bat\\\\job1.bat";
+    prm="ARG1";
+    so="C:\\\\log\\\\out.txt";
+    se="C:\\\\log\\\\err.txt";
+    ejc=8;
+    ha=y;
+    rgp=RGP_A;
+    eun=/OTHER/WAIT_NET;
+  }
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            g = parse_jp1_ajsprint(ajs_text)
+            j1 = g.nodes["/ROOT/J1"]
+            self.assertEqual(j1.metadata.get("ty_desc"), "PCジョブ")
+            self.assertEqual(j1.metadata.get("params"), "ARG1")
+            self.assertEqual(j1.metadata.get("hold"), "y")
+            self.assertEqual(j1.metadata.get("resource_group"), "RGP_A")
+            attrs = [(a["label"], a["value"]) for a in (j1.metadata.get("jp1_attrs") or [])]
+            self.assertIn(("パラメーター (prm)", "ARG1"), attrs)
+            self.assertIn(("標準出力ファイル (so)", "C:\\log\\out.txt"), attrs)
+            self.assertIn(("異常終了しきい値 (ejc)", "8"), attrs)
+            self.assertIn(("待ち合わせ対象ユニット (eun)", "/OTHER/WAIT_NET"), attrs)
+
+            d_files = render_drawio(g, tmp_path / "out", split_by="single")
+            xml_txt = d_files[0].read_text(encoding="utf-8")
+            self.assertNotIn("jp1_attrs=", xml_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

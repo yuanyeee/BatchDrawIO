@@ -23,6 +23,96 @@ _EL_RE = re.compile(
 _AR_RE = re.compile(r"^ar\s*=\s*\(\s*f\s*=\s*([^,\s]+)\s*,\s*t\s*=\s*([^,\)\s]+)(?:\s*,\s*([^)\s]+))?\s*\)\s*;")
 _EUN_RE = re.compile(r"^eun\s*=\s*([^;\s]+)\s*;")
 _NCR_RE = re.compile(r"^ncr\s*=\s*([^;\s]+)\s*;")
+_ATTR_KV_RE = re.compile(r"^([a-zA-Z0-9_]+)\s*=\s*(.+?)\s*;$")
+
+JP1_TY_DESCRIPTIONS: dict[str, str] = {
+    "g": "ジョブグループ",
+    "mg": "プランニンググループ",
+    "n": "ジョブネット",
+    "rn": "リカバリージョブネット",
+    "rm": "リモートジョブネット",
+    "rc": "起動条件",
+    "pj": "PCジョブ",
+    "j": "UNIXジョブ",
+    "rp": "リカバリーPCジョブ",
+    "rpj": "リカバリーPCジョブ",
+    "rj": "リカバリーUNIXジョブ",
+    "qj": "キュージョブ",
+    "jdj": "判定ジョブ",
+    "orj": "ORジョブ",
+    "evwj": "JP1イベント受信監視ジョブ",
+    "flwj": "ファイル監視ジョブ",
+    "lfwj": "ログファイル監視ジョブ",
+    "ntwj": "Windowsイベントログ監視ジョブ",
+    "tmwj": "実行間隔制御ジョブ",
+    "evsj": "JP1イベント送信ジョブ",
+    "nc": "ジョブネットコネクタ",
+    "fxj": "フレキシブルジョブ",
+    "htpj": "HTTP接続ジョブ",
+}
+
+_JP1_ATTR_LABELS: dict[str, str] = {
+    "sd": "開始日 (sd)",
+    "prm": "パラメーター (prm)",
+    "wkp": "作業用パス (wkp)",
+    "si": "標準入力ファイル (si)",
+    "so": "標準出力ファイル (so)",
+    "se": "標準エラー出力ファイル (se)",
+    "soa": "標準出力追加書込み (soa)",
+    "sea": "標準エラー追加書込み (sea)",
+    "ej": "異常終了判定 (ej)",
+    "ejc": "異常終了しきい値 (ejc)",
+    "ejl": "警告終了しきい値 (ejl)",
+    "ejt": "タイムアウト時間 (ejt)",
+    "ejf": "終了コードファイル (ejf)",
+    "ha": "保留属性 (ha)",
+    "mp": "多重起動 (mp)",
+    "ni": "実行優先順位 (ni)",
+    "eu": "実行ユーザー種別 (eu)",
+    "un": "実行ユーザー (un)",
+    "flwf": "監視対象ファイル (flwf)",
+    "flwc": "監視条件 (flwc)",
+    "flwi": "監視間隔 (flwi)",
+    "cy": "処理サイクル (cy)",
+    "sh": "スケジュールルール (sh)",
+    "shd": "開始日ルール (shd)",
+    "eh": "打切り時刻 (eh)",
+    "ey": "処理予定日時 (ey)",
+    "cl": "カレンダー/稼働日 (cl)",
+    "op": "オープン時刻 (op)",
+    "rg": "開始遅延監視 (rg)",
+    "rh": "終了遅延監視 (rh)",
+    "ln": "リンク先 (ln)",
+    "ed": "終了遅延/終了時刻 (ed)",
+    "etm": "タイムアウト時間 (etm)",
+    "fd": "終了遅延監視時刻 (fd)",
+    "ts": "環境変数ファイル (ts)",
+    "ev": "環境変数 (ev)",
+    "env": "環境変数 (env)",
+    "rgp": "JP1資源グループ (rgp)",
+    "opw": "所有者 (opw)",
+    "md": "実行モード (md)",
+    "eun": "待ち合わせ対象ユニット (eun)",
+    "ncr": "接続先ジョブネット (ncr)",
+    "cd": "変更日時 (cd)",
+    "cdu": "最終更新日時 (cdu)",
+    "jty": "ジョブ種別 (jty)",
+    "wt": "待ち合わせ条件種別 (wt)",
+    "wm": "待ち合わせ方法 (wm)",
+    "wc": "待ち合わせ条件 (wc)",
+}
+
+
+def describe_jp1_ty(ty_code: str) -> str:
+    """Return Japanese description for JP1 `ty=` unit type code."""
+    return JP1_TY_DESCRIPTIONS.get((ty_code or "").strip().lower(), "")
+
+
+def _clean_jp1_attr_val(raw: str) -> str:
+    val = raw.strip()
+    if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+        val = _unescape_jp1_str(val[1:-1])
+    return val
 
 
 def map_jp1_ty(ty_code: str) -> NodeType:
@@ -185,6 +275,9 @@ def parse_jp1_ajsprint(text: str) -> JobGraph:
             ty_code = m.group(1)
             cur.node_type = map_jp1_ty(ty_code)
             cur.metadata["jp1_ty"] = ty_code
+            ty_desc = describe_jp1_ty(ty_code)
+            if ty_desc:
+                cur.metadata["ty_desc"] = ty_desc
         elif m := _CM_RE.match(line):
             cur.metadata["comment"] = _unescape_jp1_str(m.group(1))
         elif m := _TE_RE.match(line):
@@ -196,7 +289,9 @@ def parse_jp1_ajsprint(text: str) -> JobGraph:
         elif m := _ST_RE.match(line):
             cur.metadata["schedule"] = m.group(1).strip()
         elif m := _SD_RE.match(line):
-            cur.metadata["schedule_date"] = m.group(1).strip()
+            sd_val = m.group(1).strip()
+            cur.metadata["schedule_date"] = sd_val
+            cur.metadata.setdefault("jp1_attrs", []).append({"label": _JP1_ATTR_LABELS["sd"], "value": sd_val})
         elif m := _EL_RE.match(line):
             child_name, child_ty, gx, gy = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
             el_map[(cur.id, child_name)] = (gx, gy, child_ty)
@@ -205,9 +300,33 @@ def parse_jp1_ajsprint(text: str) -> JobGraph:
             rel_kind = (m.group(3) or "seq").strip().lower()
             raw_ars.append((cur.id, src_name, dst_name, rel_kind))
         elif m := _EUN_RE.match(line):
-            cross_refs.append((cur.id, m.group(1).strip(), "eun"))
+            eun_val = m.group(1).strip()
+            cross_refs.append((cur.id, eun_val, "eun"))
+            cur.metadata.setdefault("jp1_attrs", []).append({"label": _JP1_ATTR_LABELS["eun"], "value": eun_val})
         elif m := _NCR_RE.match(line):
-            cross_refs.append((cur.id, m.group(1).strip(), "ncr"))
+            ncr_val = m.group(1).strip()
+            cross_refs.append((cur.id, ncr_val, "ncr"))
+            cur.metadata.setdefault("jp1_attrs", []).append({"label": _JP1_ATTR_LABELS["ncr"], "value": ncr_val})
+        elif m := _ATTR_KV_RE.match(line):
+            key = m.group(1).lower()
+            val = _clean_jp1_attr_val(m.group(2))
+            if val:
+                if key == "prm":
+                    cur.metadata["params"] = val
+                elif key == "flwf":
+                    cur.metadata["watch_file"] = val
+                elif key == "ha":
+                    cur.metadata["hold"] = val
+                elif key == "cy":
+                    cur.metadata["cycle"] = val
+                elif key == "rgp":
+                    cur.metadata["resource_group"] = val
+                elif key == "opw":
+                    cur.metadata["owner"] = val
+                if key in _JP1_ATTR_LABELS:
+                    cur.metadata.setdefault("jp1_attrs", []).append(
+                        {"label": _JP1_ATTR_LABELS[key], "value": val}
+                    )
 
     # Pass 2a: Apply `el=` GUI coordinates and fallback nodes if declared in `el=` without `unit=` block
     for (parent_id, child_name), (gx, gy, child_ty) in el_map.items():
@@ -219,7 +338,14 @@ def parse_jp1_ajsprint(text: str) -> JobGraph:
             if "jp1_ty" not in node.metadata:
                 node.node_type = map_jp1_ty(child_ty)
                 node.metadata["jp1_ty"] = child_ty
+                ty_desc = describe_jp1_ty(child_ty)
+                if ty_desc:
+                    node.metadata["ty_desc"] = ty_desc
         else:
+            child_meta = {"jp1_ty": child_ty, "jp1_path": child_id, "declared_only_in_el": True}
+            ty_desc = describe_jp1_ty(child_ty)
+            if ty_desc:
+                child_meta["ty_desc"] = ty_desc
             graph.add_node(
                 JobNode(
                     id=child_id,
@@ -228,7 +354,7 @@ def parse_jp1_ajsprint(text: str) -> JobGraph:
                     parent_id=parent_id,
                     grid_x=gx,
                     grid_y=gy,
-                    metadata={"jp1_ty": child_ty, "jp1_path": child_id, "declared_only_in_el": True},
+                    metadata=child_meta,
                 )
             )
 

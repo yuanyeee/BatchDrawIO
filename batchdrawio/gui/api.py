@@ -720,6 +720,7 @@ def _node_detail_dict(graph: JobGraph, node: JobNode, orphans: set[str]) -> dict
     return {
         "id": node.id,
         "name": node.name,
+        "source_system": graph.source_system,
         "node_type": node.node_type.value,
         "parent_id": node.parent_id,
         "is_orphan": node.id in orphans,

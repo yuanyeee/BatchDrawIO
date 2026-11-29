@@ -169,7 +169,7 @@ def _add_vertex(
         attrs["link"] = link
     if metadata:
         for k, v in metadata.items():
-            if v not in (None, ""):
+            if v not in (None, "") and not isinstance(v, (dict, list)):
                 safe_key = re.sub(r"[^a-zA-Z0-9_]", "_", str(k))
                 if safe_key and safe_key not in {"id", "label", "link"}:
                     attrs[safe_key] = str(v)

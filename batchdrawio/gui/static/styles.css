@@ -271,6 +271,53 @@ input[type="text"], input[type="number"], select {
 .field-guide-list { margin: 6px 0 2px; }
 .field-guide-list dt { font-weight: 700; color: #1e293b; margin-top: 5px; }
 .field-guide-list dd { margin: 1px 0 0 8px; color: #475569; line-height: 1.45; }
+.field-guide-sub { font-weight: 400; color: var(--muted); font-size: 11px; margin-left: 6px; }
+
+.da-fields-box {
+  margin-top: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #f8fafc;
+  padding: 6px 8px;
+}
+.da-fields-box summary {
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+  color: #334155;
+  user-select: none;
+}
+.da-fields-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11.5px;
+  margin-top: 6px;
+}
+.da-fields-table th {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 600;
+  padding: 3px 6px 3px 0;
+  width: 116px;
+  vertical-align: top;
+  border-top: 1px solid #e2e8f0;
+  word-break: break-word;
+}
+.da-fields-table td {
+  padding: 3px 0;
+  color: #0f172a;
+  vertical-align: top;
+  border-top: 1px solid #e2e8f0;
+  word-break: break-all;
+  white-space: pre-wrap;
+}
+.da-section-row th {
+  background: #e2e8f0;
+  color: #1e293b;
+  font-weight: 700;
+  padding: 3px 6px;
+  border-top: 1px solid #cbd5e1;
+}
 
 .mermaid-panel { flex: 1; display: flex; flex-direction: column; padding: 10px; overflow: hidden; }
 .mermaid-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px; }

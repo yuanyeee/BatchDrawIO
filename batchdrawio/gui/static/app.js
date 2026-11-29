@@ -12,6 +12,7 @@
 
   let HAS_TKINTER = false;
   let CURRENT_OUT_DIR = "";
+  let CURRENT_SOURCE_SYSTEM = "";
   let CURRENT_VIEW = { mode: "l1", netId: null };
   let CURRENT_NODE_ID = null;
   let CURRENT_TREE_FILTER = "all";
@@ -56,9 +57,22 @@
   function updateLoadedBadge(summary) {
     const badge = $("#loadedBadge");
     if (!summary) {
+      CURRENT_SOURCE_SYSTEM = "";
       badge.textContent = "データ未読込";
       badge.className = "badge badge-muted";
       return;
+    }
+    CURRENT_SOURCE_SYSTEM = summary.source_system || "";
+    const showDepControls = CURRENT_SOURCE_SYSTEM === "aauto" || Number(summary.deprecated_count || 0) > 0;
+    const depToggleWrap = $("#expHideDeprecated")?.closest("label");
+    if (depToggleWrap) depToggleWrap.style.display = showDepControls ? "" : "none";
+    const depChip = document.querySelector('#filterChips [data-filter="deprecated"]');
+    if (depChip) {
+      depChip.style.display = showDepControls ? "" : "none";
+      if (!showDepControls && CURRENT_TREE_FILTER === "deprecated") {
+        CURRENT_TREE_FILTER = "all";
+        $$("#filterChips .chip").forEach((c) => c.classList.toggle("active", c.dataset.filter === "all"));
+      }
     }
     const nets = summary.nodes_by_type?.net || 0;
     const jobs = (summary.nodes_by_type?.job || 0) + (summary.nodes_by_type?.condition || 0) + (summary.nodes_by_type?.recovery || 0);
@@ -435,16 +449,6 @@
     if (detail.is_orphan) warnBadges.push('<span class="tree-tag tag-orphan">孤立ジョブ候補</span>');
     if (detail.over_30b) warnBadges.push(`<span class="tree-tag tag-recovery">30バイト超過 (${detail.byte_len_cp932}B)</span>`);
 
-    const EXEC_CLASS_DESC = {
-      "1": "ホスト夜NET",
-      "2": "ホスト昼NET",
-      "3": "サーバー夜NET",
-      "4": "サーバー昼NET",
-      X: "スケジュールなし",
-      "削除まち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
-      "削除待ち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
-    };
-
     const makeLinkList = (items) => {
       if (!items || !items.length) return '<span class="muted">なし</span>';
       return `<ul class="link-list">${items.map((x) => {
@@ -458,24 +462,149 @@
       ? `<div class="status-banner-deprecated"><strong>${escapeHtml(m.status_label || "旧マスタ / 削除まち")}</strong><div>${escapeHtml(m.status_detail || "灰色の行は旧マスタになります。今は使用されていません。")}</div></div>`
       : "";
 
-    const rawExec = String(m.exec_class || "").trim();
-    const execDesc = m.exec_class_desc || EXEC_CLASS_DESC[rawExec.toUpperCase() === "X" ? "X" : rawExec] || "";
-    const execText = rawExec ? (execDesc ? `${rawExec} → ${execDesc}` : rawExec) : "";
-    const statusExecText = m.status_label
-      ? `${m.status_label}${execText ? ` / ${execText}` : ""}`
-      : (execText ? `現行 (${execText})` : "現行");
+    const srcSys = detail.source_system || CURRENT_SOURCE_SYSTEM || "aauto";
+    const isAauto = srcSys === "aauto";
+    let detailSpecificHtml = "";
 
-    const effText = m.effective_date ? `${m.effective_date}（登録日 or 変更開始日）` : "-";
-    const envText = m.environment ? `${m.environment}（システムクオリファイア）` : (m.host || "-");
-    const schedRaw = String(m.schedule || "").trim();
-    const schedText = schedRaw === "0000"
-      ? "0000（時間指定なし）"
-      : (schedRaw ? `${schedRaw}（設定時間で起動）` : "-");
-    const dataWaitRaw = String(m.data_wait || m.trigger_type || "").trim();
-    const dataWaitText = dataWaitRaw ? `${dataWaitRaw}（フラグ解除で起動）` : "なし";
-    const jclOrCmdHtml = (detail.node_type === "net" && m.jcl_count)
-      ? `${escapeHtml(String(m.jcl_count))} JOB（最大15JOB設定可能）`
-      : `<code>${escapeHtml(m.command || m.trigger_cond || "-")}</code>`;
+    if (isAauto) {
+      const EXEC_CLASS_DESC = {
+        "1": "ホスト夜NET",
+        "2": "ホスト昼NET",
+        "3": "サーバー夜NET",
+        "4": "サーバー昼NET",
+        X: "スケジュールなし",
+        "削除まち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
+        "削除待ち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
+      };
+      const rawExec = String(m.exec_class || "").trim();
+      const execDesc = m.exec_class_desc || EXEC_CLASS_DESC[rawExec.toUpperCase() === "X" ? "X" : rawExec] || "";
+      const execText = rawExec ? (execDesc ? `${rawExec} → ${execDesc}` : rawExec) : "";
+      const statusExecText = m.status_label
+        ? `${m.status_label}${execText ? ` / ${execText}` : ""}`
+        : (execText ? `現行 (${execText})` : "現行");
+
+      const effText = m.effective_date ? `${m.effective_date}（登録日 or 変更開始日）` : "-";
+      const envText = m.environment ? `${m.environment}（システムクオリファイア）` : (m.host || "-");
+      const schedRaw = String(m.schedule || "").trim();
+      const schedText = schedRaw === "0000"
+        ? "0000（時間指定なし）"
+        : (schedRaw ? `${schedRaw}（設定時間で起動）` : "-");
+      const dataWaitRaw = String(m.data_wait || m.trigger_type || "").trim();
+      const dataWaitText = dataWaitRaw ? `${dataWaitRaw}（フラグ解除で起動）` : "なし";
+      const jclOrCmdHtml = (detail.node_type === "net" && m.jcl_count)
+        ? `${escapeHtml(String(m.jcl_count))} JOB（最大15JOB設定可能）`
+        : `<code>${escapeHtml(m.command || m.trigger_cond || "-")}</code>`;
+
+      detailSpecificHtml = `
+        <table class="kv-table mt-12">
+          <tr><th>状態/実行区分</th><td>${escapeHtml(statusExecText)}</td></tr>
+          <tr><th>発効日</th><td>${escapeHtml(effText)}</td></tr>
+          <tr><th>環境/ホスト</th><td>${escapeHtml(envText)}</td></tr>
+          <tr><th>時間指定</th><td>${escapeHtml(schedText)}</td></tr>
+          <tr><th>データ待ちID</th><td>${escapeHtml(dataWaitText)}</td></tr>
+          <tr><th>JCL/コマンド</th><td>${jclOrCmdHtml}</td></tr>
+          <tr><th>種別</th><td>${escapeHtml(detail.node_type)} (${escapeHtml(m.jp1_ty || "-")})</td></tr>
+          <tr><th>コメント</th><td>${escapeHtml(m.comment || "-")}</td></tr>
+        </table>
+        <div class="mt-12"><strong>先行ノード（前提NET）</strong> <small class="muted">終了後に起動・最大8NET</small>${makeLinkList(detail.predecessors)}</div>
+        <div class="mt-8"><strong>後続ノード（直下のみ）</strong> <small class="muted">当NETを前提に持つNET</small>${makeLinkList(detail.successors)}</div>
+        <details class="field-guide-box mt-12">
+          <summary>◆ 項目説明（A-AUTO 定義ガイド）</summary>
+          <dl class="field-guide-list">
+            <dt>NET名 / 発効日</dt>
+            <dd>登録日 または 変更開始日</dd>
+            <dt>ﾃﾞｰﾀ待ち ID</dt>
+            <dd>処理起動条件。設定しているフラグが解除されたら起動します</dd>
+            <dt>時間指定</dt>
+            <dd>処理起動条件。設定している時間になったら起動します（<code>0000</code> は時間指定なし）</dd>
+            <dt>ｼｽﾃﾑｸｵﾘﾌｧｲｱ</dt>
+            <dd>処理が動く環境</dd>
+            <dt>前提NET / JCL</dt>
+            <dd>前提NET終了で起動（最大8NET設定可能）／ NET内登録JOB（最大15JOB設定可能）</dd>
+            <dt>実行区分</dt>
+            <dd>
+              <code>1</code>→ホスト夜NET ／ <code>2</code>→ホスト昼NET<br/>
+              <code>3</code>→サーバー夜NET ／ <code>4</code>→サーバー昼NET ／ <code>X</code>→スケジュールなし<br/>
+              <code>削除待ち</code>→削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）
+            </dd>
+            <dt>後続NET（直下のみ）</dt>
+            <dd>このNETを前提にもっているNET</dd>
+            <dt>◆ 灰色の行（旧ﾏｽﾀ=(*)）</dt>
+            <dd>灰色の行は旧マスタになります。今は使用されていません。</dd>
+          </dl>
+        </details>
+      `;
+    } else {
+      const tyDescText = m.ty_desc ? ` — ${m.ty_desc}` : "";
+      const jp1Rows = [
+        `<tr><th>ユニット種別</th><td>${escapeHtml(detail.node_type)} (${escapeHtml(m.jp1_ty || "-")})${escapeHtml(tyDescText)}</td></tr>`,
+      ];
+      if (m.da_action) jp1Rows.push(`<tr><th>処理区分</th><td>${escapeHtml(m.da_action)}</td></tr>`);
+      jp1Rows.push(`<tr><th>実行エージェント</th><td>${escapeHtml(m.host || "-")}</td></tr>`);
+      jp1Rows.push(`<tr><th>コマンド / スクリプト</th><td><code>${escapeHtml(m.command || "-")}</code></td></tr>`);
+      if (m.params) jp1Rows.push(`<tr><th>パラメーター</th><td><code>${escapeHtml(m.params)}</code></td></tr>`);
+      if (m.watch_file) jp1Rows.push(`<tr><th>監視対象ファイル</th><td><code>${escapeHtml(m.watch_file)}</code></td></tr>`);
+      jp1Rows.push(`<tr><th>開始時刻 / 予定</th><td>${escapeHtml(m.schedule || m.schedule_date || "-")}</td></tr>`);
+      if (m.cycle) jp1Rows.push(`<tr><th>処理サイクル</th><td>${escapeHtml(m.cycle)}</td></tr>`);
+      if (m.hold) jp1Rows.push(`<tr><th>保留</th><td>${escapeHtml(m.hold)}</td></tr>`);
+      if (m.owner) jp1Rows.push(`<tr><th>所有者</th><td>${escapeHtml(m.owner)}</td></tr>`);
+      if (m.resource_group) jp1Rows.push(`<tr><th>JP1資源グループ</th><td>${escapeHtml(m.resource_group)}</td></tr>`);
+      jp1Rows.push(`<tr><th>コメント</th><td>${escapeHtml(m.comment || "-")}</td></tr>`);
+
+      let extraFieldsHtml = "";
+      if (Array.isArray(m.da_fields) && m.da_fields.length) {
+        let lastSec = null;
+        const fRows = m.da_fields.map((f) => {
+          const sec = String(f.section || "").trim();
+          let secHdr = "";
+          if (sec && sec !== lastSec) {
+            secHdr = `<tr class="da-section-row"><th colspan="2">${escapeHtml(sec)}</th></tr>`;
+            lastSec = sec;
+          } else if (!sec) {
+            lastSec = "";
+          }
+          return `${secHdr}<tr><th>${escapeHtml(f.label || "")}</th><td>${escapeHtml(f.value || "")}</td></tr>`;
+        }).join("");
+        extraFieldsHtml = `
+          <details class="da-fields-box" open>
+            <summary>JP1 / DA 定義詳細 (${m.da_fields.length}項目)</summary>
+            <table class="da-fields-table">${fRows}</table>
+          </details>
+        `;
+      } else if (Array.isArray(m.jp1_attrs) && m.jp1_attrs.length) {
+        const aRows = m.jp1_attrs.map((a) =>
+          `<tr><th>${escapeHtml(a.label || "")}</th><td>${escapeHtml(a.value || "")}</td></tr>`
+        ).join("");
+        extraFieldsHtml = `
+          <details class="da-fields-box" open>
+            <summary>JP1 定義属性 (${m.jp1_attrs.length}項目)</summary>
+            <table class="da-fields-table">${aRows}</table>
+          </details>
+        `;
+      }
+
+      detailSpecificHtml = `
+        <table class="kv-table mt-12">${jp1Rows.join("")}</table>
+        <div class="mt-12"><strong>先行ユニット</strong>${makeLinkList(detail.predecessors)}</div>
+        <div class="mt-8"><strong>後続ユニット</strong>${makeLinkList(detail.successors)}</div>
+        ${extraFieldsHtml}
+        <details class="field-guide-box mt-12">
+          <summary>◆ JP1 ユニット種別・用語ガイド</summary>
+          <dl class="field-guide-list">
+            <dt>ユニット種別 (ty)</dt>
+            <dd>
+              <code>g</code>/<code>mg</code>: ジョブグループ ／ <code>n</code>: ジョブネット ／ <code>rn</code>: リカバリーネット<br/>
+              <code>pj</code>: PCジョブ ／ <code>j</code>: UNIXジョブ ／ <code>rp</code>/<code>rj</code>: リカバリージョブ<br/>
+              <code>flwj</code>/<code>evwj</code>/<code>tmwj</code>: 監視ジョブ ／ <code>jdj</code>: 判定ジョブ ／ <code>nc</code>: コネクタ
+            </dd>
+            <dt>接続種別 (ar)</dt>
+            <dd><code>seq</code>: 順序接続（先行終了で起動） ／ <code>con</code>: 条件接続 ／ <code>rec</code>: リカバリー（異常時起動）</dd>
+            <dt>待ち合わせ / コネクタ</dt>
+            <dd><code>eun</code>: 待ち合わせ対象ユニット ／ <code>ncr</code>: ジョブネットコネクタ接続先</dd>
+          </dl>
+        </details>
+      `;
+    }
 
     body.innerHTML = `
       <div><strong>${escapeHtml(detail.name)}</strong> ${warnBadges.join(" ")}</div>
@@ -486,43 +615,7 @@
         <button id="btnTraceImpactBoth" class="btn btn-xs btn-outline">前後すべて</button>
       </div>
       <div id="impactSummaryBox" class="mt-8" style="display:none; padding:8px; border-radius:6px; background:#f8fafc; border:1px solid #cbd5e1; font-size:12px;"></div>
-      <table class="kv-table mt-12">
-        <tr><th>状態/実行区分</th><td>${escapeHtml(statusExecText)}</td></tr>
-        <tr><th>発効日</th><td>${escapeHtml(effText)}</td></tr>
-        <tr><th>環境/ホスト</th><td>${escapeHtml(envText)}</td></tr>
-        <tr><th>時間指定</th><td>${escapeHtml(schedText)}</td></tr>
-        <tr><th>データ待ちID</th><td>${escapeHtml(dataWaitText)}</td></tr>
-        <tr><th>JCL/コマンド</th><td>${jclOrCmdHtml}</td></tr>
-        <tr><th>種別</th><td>${escapeHtml(detail.node_type)} (${escapeHtml(m.jp1_ty || "-")})</td></tr>
-        <tr><th>コメント</th><td>${escapeHtml(m.comment || "-")}</td></tr>
-      </table>
-      <div class="mt-12"><strong>先行ノード（前提NET）</strong> <small class="muted">終了後に起動・最大8NET</small>${makeLinkList(detail.predecessors)}</div>
-      <div class="mt-8"><strong>後続ノード（直下のみ）</strong> <small class="muted">当NETを前提に持つNET</small>${makeLinkList(detail.successors)}</div>
-      <details class="field-guide-box mt-12">
-        <summary>◆ 項目説明（A-AUTO 定義ガイド）</summary>
-        <dl class="field-guide-list">
-          <dt>NET名 / 発効日</dt>
-          <dd>登録日 または 変更開始日</dd>
-          <dt>ﾃﾞｰﾀ待ち ID</dt>
-          <dd>処理起動条件。設定しているフラグが解除されたら起動します</dd>
-          <dt>時間指定</dt>
-          <dd>処理起動条件。設定している時間になったら起動します（<code>0000</code> は時間指定なし）</dd>
-          <dt>ｼｽﾃﾑｸｵﾘﾌｧｲｱ</dt>
-          <dd>処理が動く環境</dd>
-          <dt>前提NET / JCL</dt>
-          <dd>前提NET終了で起動（最大8NET設定可能）／ NET内登録JOB（最大15JOB設定可能）</dd>
-          <dt>実行区分</dt>
-          <dd>
-            <code>1</code>→ホスト夜NET ／ <code>2</code>→ホスト昼NET<br/>
-            <code>3</code>→サーバー夜NET ／ <code>4</code>→サーバー昼NET ／ <code>X</code>→スケジュールなし<br/>
-            <code>削除待ち</code>→削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）
-          </dd>
-          <dt>後続NET（直下のみ）</dt>
-          <dd>このNETを前提にもっているNET</dd>
-          <dt>◆ 灰色の行（旧ﾏｽﾀ=(*)）</dt>
-          <dd>灰色の行は旧マスタになります。今は使用されていません。</dd>
-        </dl>
-      </details>
+      ${detailSpecificHtml}
     `;
 
     $("#btnTraceImpactDown").addEventListener("click", () => {

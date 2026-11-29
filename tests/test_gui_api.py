@@ -265,6 +265,44 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         self.assertIn("項目説明", index_html)
         self.assertIn("ホスト夜NET", index_html)
 
+    def test_jp1_da_node_detail_source_system_and_da_fields(self) -> None:
+        da_csv = "\n".join([
+            ",,,,属性情報,位置情報,,コマンド定義情報,,",
+            "区分,ユニット名,上位ユニット完全名,ユニット種別,所有者,位置情報,位置情報,実行ファイル名,標準出力ファイル名,標準エラー出力ファイル名",
+            ",,,,,横,縦,,ファイル名,ファイル名",
+            "追加,NET01,/,n,admin01,,,,,",
+            "追加,JOB01,/NET01,pj,admin01,1,1,run.bat,out.log,err.log",
+        ])
+        up = self._json("POST", "/api/upload", {
+            "filename": "jp1_da_detail.csv",
+            "content_base64": base64.b64encode(da_csv.encode("utf-8-sig")).decode("ascii"),
+        })
+        start = self._json("POST", "/api/convert", {
+            "source": "jp1-da",
+            "input": up["path"],
+            "emit_drawio": False,
+            "emit_mermaid": False,
+        })
+        for _ in range(50):
+            st = self._json("GET", f"/api/jobs/{start['job_id']}")
+            if st["status"] != "running":
+                break
+            time.sleep(0.05)
+        self.assertEqual(st["status"], "done")
+        self.assertEqual(st["summary"]["source_system"], "jp1-da")
+
+        detail = self._json("GET", "/api/graph/node?id=%2FNET01%2FJOB01")
+        self.assertEqual(detail["source_system"], "jp1-da")
+        self.assertEqual(detail["metadata"]["ty_desc"], "PCジョブ")
+        self.assertEqual(detail["metadata"]["owner"], "admin01")
+        labels = [f["label"] for f in detail["metadata"]["da_fields"]]
+        self.assertIn("標準出力ファイル名 / ファイル名", labels)
+        self.assertIn("標準エラー出力ファイル名 / ファイル名", labels)
+
+        _, _, js_bytes = self._req("GET", "/app.js", token=None)
+        js_text = js_bytes.decode("utf-8")
+        self.assertIn("JP1 ユニット種別・用語ガイド", js_text)
+
 
 if __name__ == "__main__":
     unittest.main()
