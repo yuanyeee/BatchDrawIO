@@ -7,6 +7,7 @@ name = "batchdrawio"
 version = "0.1.0"
 description = "A-AUTO / JP1 job asset parser, Unified IR, and draw.io / Mermaid generator (zero external dependencies)"
 readme = "README.md"
+license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
 

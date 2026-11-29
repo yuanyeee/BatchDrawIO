@@ -84,6 +84,7 @@ elseif ($Mode -eq "pyinstaller") {
             --add-data "$SamplesStage;samples" `
             --add-data "docs;docs" `
             batchdrawio\__main__.py
+        Copy-Item -Force (Join-Path $RepoRoot "LICENSE") (Join-Path $OutRoot "BatchDrawIO")
         Write-Host "ビルド完了: $(Join-Path $RepoRoot 'dist\BatchDrawIO')"
     } finally {
         Pop-Location

@@ -930,11 +930,22 @@
       },
     }, $("#minimapSvg"));
 
+    let AVAILABLE_SAMPLES = new Set(["jp1", "jp1-da", "aauto", "demo-1200"]);
     try {
       const h = await apiFetch("/api/health");
       HAS_TKINTER = Boolean(h.has_tkinter);
       if (!HAS_TKINTER) {
         $$(".browse-btn").forEach((b) => { b.style.display = "none"; });
+      }
+      if (Array.isArray(h.samples_available)) {
+        AVAILABLE_SAMPLES = new Set(h.samples_available);
+        $$(".load-sample-btn, .load-sample-go").forEach((b) => {
+          const s = b.dataset.sample;
+          if (s && !AVAILABLE_SAMPLES.has(s)) {
+            b.disabled = true;
+            b.title = "サンプルディレクトリが見つからない環境（pipインストール等）では利用できません";
+          }
+        });
       }
     } catch (err) {
       $("#convertLogs").textContent = "ローカルサーバー接続エラー: " + err.message;
@@ -963,7 +974,10 @@
     });
 
     $("#refreshSheetsBtn").addEventListener("click", refreshSheets);
-    $("#quickSampleBtn").addEventListener("click", () => loadSample("aauto", true));
+    $("#quickSampleBtn").addEventListener("click", () => {
+      const target = AVAILABLE_SAMPLES.has("aauto") ? "aauto" : "demo-1200";
+      loadSample(target, true);
+    });
     $$(".load-sample-btn").forEach((b) => b.addEventListener("click", () => loadSample(b.dataset.sample, false)));
     $$(".load-sample-go").forEach((b) => b.addEventListener("click", () => loadSample(b.dataset.sample, true)));
 

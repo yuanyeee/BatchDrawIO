@@ -109,15 +109,26 @@ def _load_sample_graph(sample_name: str, state: GuiState) -> tuple[JobGraph, str
     from batchdrawio.cli import generate_synthetic_demo
 
     s_dir = state.samples_dir
+    def _require_files(*paths: Path) -> None:
+        missing = [p.name for p in paths if not p.exists()]
+        if missing:
+            raise FileNotFoundError(
+                f"サンプルファイルが見つかりません（{', '.join(missing)}）。"
+                "pip インストール環境では「大規模デモ (1,200ジョブ)」またはローカルファイルを指定してください。"
+            )
+
     if sample_name == "jp1":
         p = s_dir / "jp1_sample.ajs"
+        _require_files(p)
         return parse_jp1_file(p), "サンプル: JP1 ajsprint (jp1_sample.ajs)", {"source": "jp1", "input": str(p)}
     if sample_name == "jp1-da":
         p = s_dir / "jp1_da_sample.xlsx"
+        _require_files(p)
         return parse_jp1_da(p), "サンプル: JP1-DA Excel (jp1_da_sample.xlsx)", {"source": "jp1-da", "input": str(p)}
     if sample_name == "aauto":
         pn = s_dir / "aauto_networks.csv"
         pj = s_dir / "aauto_jobs.csv"
+        _require_files(pn, pj)
         return parse_aauto_csv(pn, pj), "サンプル: A-AUTO CSV (販売管理・経理会計)", {
             "source": "aauto",
             "input": str(pn),
@@ -1205,6 +1216,8 @@ def handle_api(
             return _json_resp(200, {"opened": str(target)})
 
         return _json_resp(404, {"error": f"APIエンドポイントが見つかりません: {method} {path}"})
+    except FileNotFoundError as exc:
+        return _json_resp(404, {"error": str(exc)})
     except KeyError as exc:
         return _json_resp(404, {"error": str(exc)})
     except Exception as exc:

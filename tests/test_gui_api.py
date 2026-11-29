@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import tempfile
 import threading
 import time
 import unittest
@@ -306,6 +307,42 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         _, _, js_bytes = self._req("GET", "/app.js", token=None)
         js_text = js_bytes.decode("utf-8")
         self.assertIn("JP1 ユニット種別・用語ガイド", js_text)
+
+    def test_missing_samples_dir_returns_404_and_keeps_demo_1200(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = create_gui_server(port=0, token="pip-test-token", repo_root=Path(tmp))
+            port = srv.server_address[1]
+            thread = threading.Thread(target=srv.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                def call(method: str, path: str, body: dict | None = None):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    headers = {"X-BatchDrawIO-Token": "pip-test-token"}
+                    if data is not None:
+                        headers["Content-Type"] = "application/json"
+                    req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+                    try:
+                        with self.opener.open(req, timeout=10) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as err:
+                        return err.code, json.loads(err.read().decode("utf-8"))
+
+                st_h, health = call("GET", "/api/health")
+                self.assertEqual(st_h, 200)
+                self.assertEqual(health["samples_available"], ["demo-1200"])
+
+                st_miss, err_body = call("POST", "/api/load-sample", {"sample": "aauto"})
+                self.assertEqual(st_miss, 404)
+                self.assertIn("サンプルファイルが見つかりません", err_body["error"])
+
+                st_demo, demo_body = call("POST", "/api/load-sample", {"sample": "demo-1200"})
+                self.assertEqual(st_demo, 200)
+                self.assertGreater(demo_body["summary"]["nodes_by_type"]["job"], 1000)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":
