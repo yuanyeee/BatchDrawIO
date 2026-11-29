@@ -327,6 +327,7 @@ def _build_l2_payload(graph: JobGraph, net_id: str, hide_recovery: bool) -> dict
     # Build Mermaid snippet for AI copy / preview
     mmd_lines = [
         "flowchart LR",
+        "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
         "    classDef recovery fill:#f8cecc,stroke:#b85450,stroke-dasharray: 4 2;",
         "    classDef condition fill:#fff2cc,stroke:#d6b656;",
         "    classDef external fill:#f5f5f5,stroke:#666,stroke-dasharray: 5 5;",
@@ -359,6 +360,20 @@ def _build_l2_payload(graph: JobGraph, net_id: str, hide_recovery: bool) -> dict
     }
 
 
+def _ancestor_nets(graph: JobGraph, node_id: str) -> list[str]:
+    result: list[str] = []
+    cur = graph.nodes.get(node_id)
+    visited: set[str] = set()
+    while cur is not None and cur.id not in visited:
+        visited.add(cur.id)
+        if cur.node_type in {NodeType.NET, NodeType.EXTERNAL}:
+            result.append(cur.id)
+        if cur.parent_id is None:
+            break
+        cur = graph.nodes.get(cur.parent_id)
+    return result
+
+
 def _compute_impact(graph: JobGraph, start_id: str, direction: str) -> dict[str, Any]:
     if start_id not in graph.nodes:
         raise KeyError(f"ノードが見つかりません: {start_id}")
@@ -369,53 +384,100 @@ def _compute_impact(graph: JobGraph, start_id: str, direction: str) -> dict[str,
         outgoing.setdefault(e.source_id, []).append(e)
         incoming.setdefault(e.target_id, []).append(e)
 
+    seed_ids: set[str] = {start_id}
+    if graph.nodes[start_id].node_type == NodeType.NET:
+        seed_ids.update(d.id for d in graph.get_net_descendants(start_id))
+
     up_nodes: set[str] = set()
     down_nodes: set[str] = set()
     hi_edges: list[dict[str, str]] = []
-    seen_edges: set[tuple[str, str, str]] = set()
+    seen_edges: set[tuple[str, str, str, str]] = set()
 
     if direction in {"up", "both"}:
-        q = deque([start_id])
-        visited = {start_id}
+        visited = set(seed_ids)
+        q = deque(sorted(seed_ids))
         while q:
             cur = q.popleft()
             for e in incoming.get(cur, []):
-                key = (e.source_id, e.target_id, e.edge_type.value)
+                key = (e.source_id, e.target_id, e.edge_type.value, "up")
                 if key not in seen_edges:
                     seen_edges.add(key)
-                    hi_edges.append({"source_id": e.source_id, "target_id": e.target_id, "edge_type": e.edge_type.value})
+                    hi_edges.append({
+                        "source_id": e.source_id,
+                        "target_id": e.target_id,
+                        "edge_type": e.edge_type.value,
+                        "direction": "up",
+                    })
                 if e.source_id not in visited:
                     visited.add(e.source_id)
-                    up_nodes.add(e.source_id)
+                    if e.source_id not in seed_ids:
+                        up_nodes.add(e.source_id)
                     q.append(e.source_id)
 
     if direction in {"down", "both"}:
-        q = deque([start_id])
-        visited = {start_id}
+        visited = set(seed_ids)
+        q = deque(sorted(seed_ids))
         while q:
             cur = q.popleft()
             for e in outgoing.get(cur, []):
-                key = (e.source_id, e.target_id, e.edge_type.value)
+                key = (e.source_id, e.target_id, e.edge_type.value, "down")
                 if key not in seen_edges:
                     seen_edges.add(key)
-                    hi_edges.append({"source_id": e.source_id, "target_id": e.target_id, "edge_type": e.edge_type.value})
+                    hi_edges.append({
+                        "source_id": e.source_id,
+                        "target_id": e.target_id,
+                        "edge_type": e.edge_type.value,
+                        "direction": "down",
+                    })
                 if e.target_id not in visited:
                     visited.add(e.target_id)
-                    down_nodes.add(e.target_id)
+                    if e.target_id not in seed_ids:
+                        down_nodes.add(e.target_id)
                     q.append(e.target_id)
+
+    start_root_net = _resolve_root_net(graph, start_id)
+
+    up_nets: set[str] = set()
+    for nid in up_nodes:
+        for anc in _ancestor_nets(graph, nid):
+            if anc != start_id and anc != start_root_net:
+                up_nets.add(anc)
+
+    down_nets: set[str] = set()
+    for nid in down_nodes:
+        for anc in _ancestor_nets(graph, nid):
+            if anc != start_id and anc != start_root_net:
+                down_nets.add(anc)
 
     affected_nets: set[str] = set()
     for nid in up_nodes | down_nodes | {start_id}:
-        owner = _resolve_owning_net(graph, nid)
-        if owner:
-            affected_nets.add(owner)
+        affected_nets.update(_ancestor_nets(graph, nid))
+
+    l1_highlight_edges: list[dict[str, str]] = []
+    seen_l1_hi: set[tuple[str, str, str]] = set()
+    for he in hi_edges:
+        sr = _resolve_root_net(graph, he["source_id"])
+        tr = _resolve_root_net(graph, he["target_id"])
+        if sr and tr and sr != tr:
+            l1_key = (sr, tr, he["direction"])
+            if l1_key not in seen_l1_hi:
+                seen_l1_hi.add(l1_key)
+                l1_highlight_edges.append({
+                    "source_id": sr,
+                    "target_id": tr,
+                    "direction": he["direction"],
+                })
 
     return {
         "node_id": start_id,
         "direction": direction,
+        "start_root_net": start_root_net,
         "upstream_nodes": sorted(up_nodes),
         "downstream_nodes": sorted(down_nodes),
+        "upstream_nets": sorted(up_nets),
+        "downstream_nets": sorted(down_nets),
         "highlight_edges": hi_edges,
+        "l1_highlight_edges": l1_highlight_edges,
         "affected_nets": sorted(affected_nets),
     }
 
@@ -463,29 +525,36 @@ def _build_focus_payload(
 
         group_boxes: list[dict[str, Any]] = []
         net_boxes: list[dict[str, Any]] = []
-        cols = 2
-        cur_col_y = [40, 40]
-        col_x_start = [40, 500]
-        g_idx = 0
+        group_specs: list[tuple[JobNode, list[JobNode], dict[str, tuple[int, int]], int, int]] = []
         for grp in groups:
             grp_nets = nets_by_group.get(grp.id, [])
             if not grp_nets:
                 continue
-            col = g_idx % cols
-            g_idx += 1
-            gx, gy = col_x_start[col], cur_col_y[col]
             sub_pos = compute_node_positions(grp_nets, raw_l1_edges, prefer_native_coords=False)
             gw = max(380, max((x + DEFAULT_NODE_WIDTH for x, _ in sub_pos.values()), default=240) + 30)
             gh = max(140, max((y + DEFAULT_NODE_HEIGHT for _, y in sub_pos.values()), default=120) + 30)
-            group_boxes.append({"id": grp.id, "name": grp.name, "x": gx, "y": gy, "width": gw, "height": gh})
-            for net in grp_nets:
-                nx, ny = sub_pos[net.id]
-                net_boxes.append({
-                    "id": net.id, "name": net.name, "node_type": NodeType.NET.value, "group_id": grp.id,
-                    "x": gx + nx, "y": gy + ny, "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT,
-                    "child_count": len(graph.get_net_descendants(net.id)), "metadata": net.metadata,
-                })
-            cur_col_y[col] = gy + gh + 40
+            group_specs.append((grp, grp_nets, sub_pos, gw, gh))
+
+        cols = 2
+        col_buckets: list[list[tuple[JobNode, list[JobNode], dict[str, tuple[int, int]], int, int]]] = [[], []]
+        for g_idx, spec in enumerate(group_specs):
+            col_buckets[g_idx % cols].append(spec)
+        col0_w = max((s[3] for s in col_buckets[0]), default=380)
+        col_x_start = [40, 40 + col0_w + 60]
+        cur_col_y = [40, 40]
+        for col, bucket in enumerate(col_buckets):
+            gx = col_x_start[col]
+            for grp, grp_nets, sub_pos, gw, gh in bucket:
+                gy = cur_col_y[col]
+                group_boxes.append({"id": grp.id, "name": grp.name, "x": gx, "y": gy, "width": gw, "height": gh})
+                for net in grp_nets:
+                    nx, ny = sub_pos[net.id]
+                    net_boxes.append({
+                        "id": net.id, "name": net.name, "node_type": NodeType.NET.value, "group_id": grp.id,
+                        "x": gx + nx, "y": gy + ny, "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT,
+                        "child_count": len(graph.get_net_descendants(net.id)), "metadata": net.metadata,
+                    })
+                cur_col_y[col] = gy + gh + 40
 
         bottom_y = max(cur_col_y)
         for net in nets_by_group.get(None, []):
@@ -513,7 +582,8 @@ def _build_focus_payload(
     net = graph.nodes.get(net_id)
     if net is None or net.node_type != NodeType.NET:
         raise KeyError(f"ジョブネット/ネットワークが見つかりません: {net_id}")
-    descendants = [n for n in graph.get_children(net.id) if n.id in active_ids]
+    active_or_nets = active_ids | set(impact["affected_nets"])
+    descendants = [n for n in graph.get_children(net.id) if n.id in active_or_nets]
     if hide_recovery:
         descendants = [n for n in descendants if n.node_type != NodeType.RECOVERY]
     local_ids = {n.id for n in descendants}
@@ -522,8 +592,8 @@ def _build_focus_payload(
     for edge in graph.edges:
         if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
             continue
-        if (edge.source_id in local_ids and edge.target_id in active_ids) or (
-            edge.target_id in local_ids and edge.source_id in active_ids
+        if (edge.source_id in local_ids and edge.target_id in active_or_nets) or (
+            edge.target_id in local_ids and edge.source_id in active_or_nets
         ):
             relevant_edges.append(edge)
             if edge.source_id not in local_ids:

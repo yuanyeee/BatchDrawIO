@@ -27,25 +27,59 @@ def safe_filename(raw_name: str) -> str:
 
 
 def _escape_label(text: str) -> str:
-    return text.replace('"', "'").replace("\n", " ")
+    return (
+        text.replace("\r", " ")
+        .replace("\n", " ")
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace('"', "'")
+        .replace("#", "＃")
+    )
+
+
+def _escape_edge_label(text: str) -> str:
+    return (
+        _escape_label(text)
+        .replace("|", "/")
+        .replace("[", "(")
+        .replace("]", ")")
+    )
+
+
+def _format_node_label(name: str, comment: str = "", suffix: str = "") -> str:
+    parts = [_escape_label(name)]
+    cmt = comment.strip()
+    if cmt:
+        parts.append(f"({_escape_label(cmt)})")
+    if suffix:
+        parts.append(_escape_label(suffix))
+    return "<br/>".join(parts)
 
 
 def _format_node_decl(node: JobNode) -> str:
     sid = safe_mermaid_id(node.id)
-    label = _escape_label(node.name)
+    cmt = str(node.metadata.get("comment") or "")
+    if node.node_type == NodeType.NET:
+        label = _format_node_label(node.name, cmt)
+        return f'    {sid}[["{label}"]]:::subnet'
     if node.node_type == NodeType.RECOVERY:
-        return f'    {sid}(["{label} [Recovery]"]):::recovery'
+        label = _format_node_label(node.name, cmt, suffix="[Recovery]")
+        return f'    {sid}(["{label}"]):::recovery'
     if node.node_type == NodeType.CONDITION:
+        label = _format_node_label(node.name, cmt)
         return f'    {sid}{{{{"{label}"}}}}:::condition'
     if node.node_type == NodeType.EXTERNAL:
-        return f'    {sid}["{label} (External)"]:::external'
+        label = _format_node_label(node.name, cmt, suffix="" if cmt.strip() else "(External)")
+        return f'    {sid}["{label}"]:::external'
+    label = _format_node_label(node.name, cmt)
     return f'    {sid}["{label}"]'
 
 
 def _format_edge(edge: JobEdge) -> str:
     src = safe_mermaid_id(edge.source_id)
     dst = safe_mermaid_id(edge.target_id)
-    lbl = _escape_label(edge.label) if edge.label else ""
+    lbl = _escape_edge_label(edge.label) if edge.label else ""
     if edge.edge_type == EdgeType.RECOVERY:
         return f"    {src} -. {lbl or '異常'} .-> {dst}"
     if edge.edge_type == EdgeType.CONDITIONAL:
@@ -68,6 +102,22 @@ def _resolve_owning_net(graph: JobGraph, node_id: str) -> Optional[str]:
     return None
 
 
+def _resolve_root_net(graph: JobGraph, node_id: str) -> Optional[str]:
+    cur = graph.nodes.get(node_id)
+    visited: set[str] = set()
+    last_net: Optional[str] = None
+    while cur is not None and cur.id not in visited:
+        visited.add(cur.id)
+        if cur.node_type == NodeType.EXTERNAL:
+            return cur.id
+        if cur.node_type == NodeType.NET:
+            last_net = cur.id
+        if cur.parent_id is None:
+            break
+        cur = graph.nodes.get(cur.parent_id)
+    return last_net
+
+
 def _render_l1_overview(graph: JobGraph, out_path: Path, net_files: dict[str, str]) -> None:
     groups = sorted(graph.get_groups(), key=lambda n: n.name)
     nets = sorted(graph.get_root_nets(), key=lambda n: n.name)
@@ -84,6 +134,7 @@ def _render_l1_overview(graph: JobGraph, out_path: Path, net_files: dict[str, st
         "",
         "```mermaid",
         "flowchart LR",
+        "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
         "    classDef external stroke-dasharray: 5 5,fill:#f5f5f5,stroke:#666;",
     ]
 
@@ -98,29 +149,35 @@ def _render_l1_overview(graph: JobGraph, out_path: Path, net_files: dict[str, st
             continue
         lines.append(f'    subgraph {safe_mermaid_id(grp.id)} ["{_escape_label(grp.name)}"]')
         for net in grp_nets:
-            lines.append(f'        {safe_mermaid_id(net.id)}["{_escape_label(net.name)}"]')
+            nlbl = _format_node_label(net.name, str(net.metadata.get("comment") or ""))
+            lines.append(f'        {safe_mermaid_id(net.id)}["{nlbl}"]:::subnet')
         lines.append("    end")
 
     for net in nets_by_group.get(None, []):
-        lines.append(f'    {safe_mermaid_id(net.id)}["{_escape_label(net.name)}"]')
+        nlbl = _format_node_label(net.name, str(net.metadata.get("comment") or ""))
+        lines.append(f'    {safe_mermaid_id(net.id)}["{nlbl}"]:::subnet')
 
     for ext in externals:
         lines.append(_format_node_decl(ext))
 
-    # Aggregate cross-net edges at NET/EXTERNAL level
+    # Aggregate cross-net edges at root NET/EXTERNAL level
     seen_l1_edges: set[tuple[str, str, str]] = set()
     for edge in graph.edges:
-        src_owner = _resolve_owning_net(graph, edge.source_id)
-        dst_owner = _resolve_owning_net(graph, edge.target_id)
+        src_owner = _resolve_root_net(graph, edge.source_id)
+        dst_owner = _resolve_root_net(graph, edge.target_id)
         if src_owner and dst_owner and src_owner != dst_owner:
             key = (src_owner, dst_owner, edge.label)
             if key not in seen_l1_edges:
                 seen_l1_edges.add(key)
-                lbl = _escape_label(edge.label)
+                lbl = _escape_edge_label(edge.label)
                 if lbl:
                     lines.append(f"    {safe_mermaid_id(src_owner)} ==>|{lbl}| {safe_mermaid_id(dst_owner)}")
                 else:
                     lines.append(f"    {safe_mermaid_id(src_owner)} ==> {safe_mermaid_id(dst_owner)}")
+
+    for net in nets:
+        if net.id in net_files:
+            lines.append(f'    click {safe_mermaid_id(net.id)} "{net_files[net.id]}"')
 
     lines.extend([
         "```",
@@ -150,6 +207,7 @@ def _render_l2_net(
     out_path: Path,
     hide_recovery: bool,
     max_nodes: int,
+    net_files: Optional[dict[str, str]] = None,
 ) -> None:
     descendants = graph.get_children(net.id)
     if hide_recovery:
@@ -179,6 +237,13 @@ def _render_l2_net(
     neighbor_nodes = [graph.nodes[nid] for nid in sorted(neighbor_ids) if nid in graph.nodes]
     all_nodes = sorted(descendants, key=lambda n: n.name) + neighbor_nodes
 
+    nav_links = []
+    parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
+    if parent_node and parent_node.node_type == NodeType.NET and net_files and parent_node.id in net_files:
+        nav_links.append(f"[↑ 親ネットへ戻る ({parent_node.name})]({Path(net_files[parent_node.id]).name})")
+    nav_links.append("[← L1 全体俯瞰図へ戻る](../L1_overview.md)")
+    nav_links.append("[← 目次へ戻る](../INDEX.md)")
+
     lines: list[str] = [
         f"# L2 ジョブ詳細図: {net.name}",
         "",
@@ -187,7 +252,7 @@ def _render_l2_net(
         f"- **備考**: {net.metadata.get('comment') or '-'}",
         f"- **表示ジョブ数**: {len(descendants)}（リカバリー非表示: `{hide_recovery}`）",
         "",
-        "[← L1 全体俯瞰図へ戻る](../L1_overview.md) | [← 目次へ戻る](../INDEX.md)",
+        " | ".join(nav_links),
         "",
     ]
 
@@ -205,6 +270,7 @@ def _render_l2_net(
             lines.extend([
                 "```mermaid",
                 "flowchart LR",
+                "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
                 "    classDef recovery fill:#f8cecc,stroke:#b85450,stroke-dasharray: 4 2;",
                 "    classDef condition fill:#fff2cc,stroke:#d6b656;",
                 "    classDef external fill:#f5f5f5,stroke:#666,stroke-dasharray: 5 5;",
@@ -214,6 +280,17 @@ def _render_l2_net(
             for edge in relevant_edges:
                 if edge.source_id in chunk_ids and edge.target_id in chunk_ids:
                     lines.append(_format_edge(edge))
+            if net_files:
+                for node in chunk:
+                    target_net = (
+                        node.id
+                        if node.node_type == NodeType.NET
+                        else _resolve_owning_net(graph, node.id)
+                    )
+                    if target_net and target_net != net.id and target_net in net_files:
+                        lines.append(
+                            f'    click {safe_mermaid_id(node.id)} "{Path(net_files[target_net]).name}"'
+                        )
             lines.extend(["```", ""])
 
             if len(chunks) > 1:
@@ -247,8 +324,12 @@ def _render_l2_net(
         host = n.metadata.get("host") or "-"
         preds = ", ".join(preds_map.get(n.id, [])) or "-"
         cmt = (n.metadata.get("comment") or "-").replace("|", "/")
+        if n.node_type == NodeType.NET and net_files and n.id in net_files:
+            name_col = f"[{n.name}]({Path(net_files[n.id]).name})"
+        else:
+            name_col = n.name
         lines.append(
-            f"| `{n.id}` | {n.name} | `{n.node_type.value}` | `{cmd}` | {host} | {preds} | {cmt} |"
+            f"| `{n.id}` | {name_col} | `{n.node_type.value}` | `{cmd}` | {host} | {preds} | {cmt} |"
         )
 
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -266,15 +347,19 @@ def render_mermaid(
     l2_dir.mkdir(parents=True, exist_ok=True)
 
     nets = sorted(graph.get_nets(), key=lambda n: n.name)
-    net_rel_files: dict[str, str] = {}
+    net_rel_files = {net.id: f"l2/{safe_filename(net.id)}.md" for net in nets}
     outputs: dict[str, Path] = {}
 
     for net in nets:
-        fname = f"{safe_filename(net.id)}.md"
-        rel = f"l2/{fname}"
-        net_rel_files[net.id] = rel
-        l2_path = l2_dir / fname
-        _render_l2_net(graph, net, l2_path, hide_recovery=hide_recovery, max_nodes=max_nodes)
+        l2_path = base / net_rel_files[net.id]
+        _render_l2_net(
+            graph,
+            net,
+            l2_path,
+            hide_recovery=hide_recovery,
+            max_nodes=max_nodes,
+            net_files=net_rel_files,
+        )
         outputs[f"l2:{net.id}"] = l2_path
 
     l1_path = base / "L1_overview.md"

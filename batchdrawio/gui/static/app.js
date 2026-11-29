@@ -422,6 +422,7 @@
         <button id="btnTraceImpactDown" class="btn btn-xs btn-primary">このジョブの下流影響を見る</button>
         <button id="btnTraceImpactBoth" class="btn btn-xs btn-outline">前後すべて</button>
       </div>
+      <div id="impactSummaryBox" class="mt-8" style="display:none; padding:8px; border-radius:6px; background:#f8fafc; border:1px solid #cbd5e1; font-size:12px;"></div>
       <table class="kv-table mt-12">
         <tr><th>種別</th><td>${escapeHtml(detail.node_type)} (${escapeHtml(m.jp1_ty || "-")})</td></tr>
         <tr><th>コマンド</th><td><code>${escapeHtml(m.command || m.trigger_cond || "-")}</code></td></tr>
@@ -452,12 +453,48 @@
     }
   }
 
+  function renderImpactSummary(impact) {
+    const box = $("#impactSummaryBox");
+    if (!box) return;
+    if (!impact) {
+      box.style.display = "none";
+      box.innerHTML = "";
+      return;
+    }
+    const upCnt = (impact.upstream_nodes || []).length;
+    const downCnt = (impact.downstream_nodes || []).length;
+    const nets = impact.affected_nets || [];
+    const netChips = nets.map((nid) => {
+      const shortName = nid.split("/").pop() || nid;
+      return `<button type="button" class="btn btn-xs btn-outline impact-net-jump" data-nid="${escapeHtml(nid)}" style="margin:2px;">${escapeHtml(shortName)}</button>`;
+    }).join("");
+    box.style.display = "block";
+    box.innerHTML = `
+      <div><strong>影響サマリー</strong>: <span style="color:#d97706;">上流 ${upCnt}</span> / <span style="color:#dc2626;">下流 ${downCnt}</span> / 関係ネット ${nets.length}</div>
+      ${nets.length ? `<div class="mt-4">${netChips}</div>` : ""}
+    `;
+    box.querySelectorAll(".impact-net-jump").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nid = btn.dataset.nid;
+        if (!nid) return;
+        try {
+          await showL2(nid);
+        } catch {
+          await showL1();
+          await selectNode(nid, { center: true });
+        }
+      });
+    });
+  }
+
   async function applyImpactIfActive() {
     const dir = $("#impactMode").value;
     const focusOn = $("#chkFocusImpact").checked;
     if (dir === "off" || !CURRENT_NODE_ID) {
       LAST_IMPACT = null;
+      renderImpactSummary(null);
       if (IS_FOCUSED_VIEW) {
+        IS_FOCUSED_VIEW = false;
         if (CURRENT_VIEW.mode === "l1") await showL1();
         else if (CURRENT_VIEW.netId) await showL2(CURRENT_VIEW.netId);
         return;
@@ -473,6 +510,7 @@
         );
         IS_FOCUSED_VIEW = true;
         LAST_IMPACT = res.impact;
+        renderImpactSummary(res.impact);
         if (res.mode === "l1" && res.l1) VIEWER.renderL1(res.l1);
         else if (res.mode === "l2" && res.l2) VIEWER.renderL2(res.l2);
         VIEWER.setImpact(res.impact, CURRENT_NODE_ID);
@@ -487,9 +525,11 @@
       }
       const imp = await apiFetch(`/api/graph/impact?node_id=${encodeURIComponent(CURRENT_NODE_ID)}&direction=${dir}`);
       LAST_IMPACT = imp;
+      renderImpactSummary(imp);
       VIEWER.setImpact(imp, CURRENT_NODE_ID);
     } catch {
       LAST_IMPACT = null;
+      renderImpactSummary(null);
       VIEWER.setImpact(null, CURRENT_NODE_ID);
     }
   }

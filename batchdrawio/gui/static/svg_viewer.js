@@ -34,6 +34,8 @@ class SvgTopologyViewer {
       ["arrow-cond", "#d97706"],
       ["arrow-cross", "#0066cc"],
       ["arrow-impact", "#dc2626"],
+      ["arrow-impact-up", "#d97706"],
+      ["arrow-impact-down", "#dc2626"],
     ];
     for (const [id, color] of colors) {
       const m = document.createElementNS("http://www.w3.org/2000/svg", "marker");
@@ -202,15 +204,22 @@ class SvgTopologyViewer {
 
     const up = new Set(this.impactState?.upstream_nodes || []);
     const down = new Set(this.impactState?.downstream_nodes || []);
+    const upNets = new Set(this.impactState?.upstream_nets || []);
+    const downNets = new Set(this.impactState?.downstream_nets || []);
     const activeNets = new Set(this.impactState?.affected_nets || []);
+    const startRoot = this.impactState?.start_root_net || null;
+    const hasExactStart = this.impactState ? this.nodeBoxes.some((b) => b.id === this.impactState.node_id) : false;
 
     for (const n of this.nodeBoxes) {
       let fill = "#cbd5e1";
       if (this.impactState) {
-        if (n.id === this.impactState.node_id) fill = "#1d4ed8";
-        else if (up.has(n.id)) fill = "#d97706";
-        else if (down.has(n.id)) fill = "#dc2626";
-        else if (activeNets.has(n.id)) fill = "#ef4444";
+        const isUp = up.has(n.id) || upNets.has(n.id);
+        const isDown = down.has(n.id) || downNets.has(n.id);
+        if (n.id === this.impactState.node_id || (!hasExactStart && startRoot && n.id === startRoot)) fill = "#1d4ed8";
+        else if (isUp && isDown) fill = "#7c3aed";
+        else if (isUp) fill = "#d97706";
+        else if (isDown) fill = "#dc2626";
+        else if (activeNets.has(n.id)) fill = "#94a3b8";
       } else if (n.id === this.selectedId) {
         fill = "#1d4ed8";
       }
@@ -284,25 +293,40 @@ class SvgTopologyViewer {
 
     const up = new Set(this.impactState.upstream_nodes || []);
     const down = new Set(this.impactState.downstream_nodes || []);
+    const upNets = new Set(this.impactState.upstream_nets || []);
+    const downNets = new Set(this.impactState.downstream_nets || []);
     const activeNets = new Set(this.impactState.affected_nets || []);
-    const active = new Set([...up, ...down, this.impactState.node_id]);
-    const hiEdges = new Set(
-      (this.impactState.highlight_edges || []).map((e) => `${e.source_id}->${e.target_id}`)
-    );
+    const startRoot = this.impactState.start_root_net || null;
+    const hasExactStart = this.nodeBoxes.some((b) => b.id === this.impactState.node_id);
+
+    const edgeDirMap = new Map();
+    for (const e of [...(this.impactState.highlight_edges || []), ...(this.impactState.l1_highlight_edges || [])]) {
+      const k = `${e.source_id}->${e.target_id}`;
+      const dir = e.direction || "down";
+      const prev = edgeDirMap.get(k);
+      if (!prev) edgeDirMap.set(k, dir);
+      else if (prev !== dir) edgeDirMap.set(k, "both");
+    }
 
     allNodes.forEach((el) => {
       const nid = el.getAttribute("data-node-id");
-      const hit = active.has(nid) || activeNets.has(nid);
+      const isStart = nid === this.impactState.node_id || (!hasExactStart && startRoot && nid === startRoot);
+      const isUp = up.has(nid) || upNets.has(nid);
+      const isDown = down.has(nid) || downNets.has(nid);
+      const hit = isStart || isUp || isDown || activeNets.has(nid);
       el.style.opacity = hit ? "1" : "0.2";
       const box = el.querySelector(".node-box");
       if (box) {
-        if (nid === this.impactState.node_id) {
+        if (isStart) {
           box.setAttribute("stroke", "#1d4ed8");
           box.setAttribute("stroke-width", "3.5");
-        } else if (up.has(nid)) {
+        } else if (isUp && isDown) {
+          box.setAttribute("stroke", "#7c3aed");
+          box.setAttribute("stroke-width", "2.8");
+        } else if (isUp) {
           box.setAttribute("stroke", "#d97706");
           box.setAttribute("stroke-width", "2.8");
-        } else if (down.has(nid)) {
+        } else if (isDown) {
           box.setAttribute("stroke", "#dc2626");
           box.setAttribute("stroke-width", "2.8");
         } else {
@@ -314,12 +338,14 @@ class SvgTopologyViewer {
 
     allEdges.forEach((el) => {
       const key = el.getAttribute("data-edge-key");
-      const hit = hiEdges.has(key);
-      el.style.opacity = hit ? "1" : "0.15";
-      if (hit) {
-        el.setAttribute("stroke", "#dc2626");
+      const dir = edgeDirMap.get(key);
+      el.style.opacity = dir ? "1" : "0.15";
+      if (dir) {
+        const color = dir === "up" ? "#d97706" : dir === "both" ? "#7c3aed" : "#dc2626";
+        const marker = dir === "up" ? "url(#arrow-impact-up)" : dir === "both" ? "url(#arrow-impact)" : "url(#arrow-impact-down)";
+        el.setAttribute("stroke", color);
         el.setAttribute("stroke-width", "2.5");
-        el.setAttribute("marker-end", "url(#arrow-impact)");
+        el.setAttribute("marker-end", marker);
       } else {
         el.setAttribute("stroke", el.getAttribute("data-orig-stroke") || "#475569");
         el.setAttribute("stroke-width", el.getAttribute("data-orig-stroke-width") || "1.6");

@@ -471,6 +471,68 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             aauto_files = render_drawio(aauto, tmp_path / "aauto", split_by="single")
             self._assert_drawio_no_box_edge_overlap(aauto_files[0])
 
+    def test_drawio_and_mermaid_nested_links_and_l1_edges(self) -> None:
+        g = JobGraph(source_system="test")
+        g.add_node(JobNode(id="G1", name="G1", node_type=NodeType.GROUP))
+        g.add_node(JobNode(id="G2", name="G2", node_type=NodeType.GROUP))
+        g.add_node(JobNode(id="ROOT_NET", name="ROOT_NET", node_type=NodeType.NET, parent_id="G1", metadata={"comment": "親ネット"}))
+        g.add_node(JobNode(id="SUB_NET", name="SUB_NET", node_type=NodeType.NET, parent_id="ROOT_NET", metadata={"comment": "子ネット"}))
+        g.add_node(JobNode(id="SUB_JOB", name="SUB<JOB>", node_type=NodeType.JOB, parent_id="SUB_NET", metadata={"comment": '処理"1" & check'}))
+        g.add_node(JobNode(id="OTHER_NET", name="OTHER_NET", node_type=NodeType.NET, parent_id="G2", metadata={"comment": "他グループネット"}))
+        g.add_node(JobNode(id="OTHER_JOB", name="OTHER_JOB", node_type=NodeType.JOB, parent_id="OTHER_NET", metadata={"comment": "受領ジョブ"}))
+        g.add_edge(JobEdge(source_id="SUB_JOB", target_id="OTHER_JOB", edge_type=EdgeType.CROSS_NET, label="link|step[1]"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            # draw.io: single, group, net modes
+            for mode in ("single", "group", "net"):
+                files = render_drawio(g, tmp_path / f"d_{mode}", split_by=mode)
+                self.assertGreaterEqual(len(files), 1)
+                if mode == "single":
+                    self._assert_drawio_no_box_edge_overlap(files[0])
+                    root = ET.fromstring(files[0].read_text(encoding="utf-8"))
+                    diags = {d.attrib["name"]: d for d in root.findall("diagram")}
+                    # L1 must have cross-net edge ROOT_NET -> OTHER_NET even though source is inside SUB_NET
+                    l1_edges = [c for c in diags["L1_Overview"].findall(".//mxCell") if c.attrib.get("edge") == "1"]
+                    self.assertEqual(len(l1_edges), 1)
+                    # L2 ROOT_NET must link SUB_NET -> SUB_NET page AND have back nav to L1_Overview
+                    root_uos = diags["ROOT_NET"].findall(".//UserObject")
+                    sub_box = next(u for u in root_uos if "SUB_NET" in u.attrib.get("label", ""))
+                    self.assertEqual(sub_box.attrib.get("link"), f"data:page/id,{diags['SUB_NET'].attrib['id']}")
+                    self.assertTrue(any(u.attrib.get("link") == "data:page/id,page_l1_overview" for u in root_uos))
+                    # L3 SUB_NET must link neighbor OTHER_JOB -> OTHER_NET page AND have back nav to ROOT_NET
+                    sub_uos = diags["SUB_NET"].findall(".//UserObject")
+                    nbr_box = next(u for u in sub_uos if "OTHER_JOB" in u.attrib.get("label", ""))
+                    self.assertEqual(nbr_box.attrib.get("link"), f"data:page/id,{diags['OTHER_NET'].attrib['id']}")
+                    self.assertTrue(any(u.attrib.get("link") == f"data:page/id,{diags['ROOT_NET'].attrib['id']}" for u in sub_uos))
+                elif mode == "group":
+                    # Cross-group neighbor link in groups/*.drawio points to OTHER_NET's group file#page_...
+                    grp_text = "\n".join(p.read_text(encoding="utf-8") for p in files if "groups" in p.as_posix())
+                    self.assertIn(".drawio#page_", grp_text)
+                    self.assertIn("../L1_overview.drawio", grp_text)
+                else:
+                    l2_text = "\n".join(p.read_text(encoding="utf-8") for p in files if "/l2/" in p.as_posix())
+                    self.assertIn("../L1_overview.drawio", l2_text)
+                    self.assertIn(".drawio", l2_text)
+
+            # Mermaid checks
+            m_files = render_mermaid(g, tmp_path / "m")
+            l1_md = m_files["l1"].read_text(encoding="utf-8")
+            self.assertIn("==>", l1_md)
+            self.assertIn("(親ネット)", l1_md)
+            self.assertIn("click ", l1_md)
+
+            root_md = m_files["l2:ROOT_NET"].read_text(encoding="utf-8")
+            self.assertIn(":::subnet", root_md)
+            self.assertIn("[[", root_md)
+            self.assertIn("click ", root_md)
+
+            sub_md = m_files["l2:SUB_NET"].read_text(encoding="utf-8")
+            self.assertIn("親ネットへ戻る (ROOT_NET)", sub_md)
+            self.assertIn("SUB&lt;JOB&gt;", sub_md)
+            self.assertIn("処理'1' &amp; check", sub_md)
+            self.assertIn("link/step(1)", sub_md)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -207,6 +207,22 @@ def _resolve_owning_net(graph: JobGraph, node_id: str) -> Optional[str]:
     return None
 
 
+def _resolve_root_net(graph: JobGraph, node_id: str) -> Optional[str]:
+    cur = graph.nodes.get(node_id)
+    visited: set[str] = set()
+    last_net: Optional[str] = None
+    while cur is not None and cur.id not in visited:
+        visited.add(cur.id)
+        if cur.node_type == NodeType.EXTERNAL:
+            return cur.id
+        if cur.node_type == NodeType.NET:
+            last_net = cur.id
+        if cur.parent_id is None:
+            break
+        cur = graph.nodes.get(cur.parent_id)
+    return last_net
+
+
 def _seg_hits_rect(x1: int, y1: int, x2: int, y2: int, rect: Rect, pad: int = 6) -> bool:
     """Return True if axis-aligned segment intersects padded rect interior/boundary."""
     rx, ry, rw, rh = rect
@@ -708,12 +724,12 @@ def _build_l1_diagram(
     abs_rects: dict[str, Rect] = {}
     header_obstacles: list[Rect] = []
 
-    # Aggregate L1 edges between NET/EXTERNAL nodes
+    # Aggregate L1 edges between root NET/EXTERNAL nodes
     l1_edges: list[JobEdge] = []
     seen_l1: set[tuple[str, str, str]] = set()
     for e in graph.edges:
-        s_net = _resolve_owning_net(graph, e.source_id)
-        t_net = _resolve_owning_net(graph, e.target_id)
+        s_net = _resolve_root_net(graph, e.source_id)
+        t_net = _resolve_root_net(graph, e.target_id)
         if s_net and t_net and s_net != t_net:
             key = (s_net, t_net, e.label)
             if key not in seen_l1:
@@ -896,6 +912,9 @@ def _build_l2_diagram(
     net: JobNode,
     diagram_id: str,
     hide_recovery: bool,
+    page_links: Optional[dict[str, str]] = None,
+    parent_link: Optional[str] = None,
+    parent_label: str = "",
 ) -> ET.Element:
     tab_name = net.name[:30]
     diagram, root = _new_diagram(tab_name, diagram_id)
@@ -949,7 +968,28 @@ def _build_l2_diagram(
     container_w = max(440, max_rx + 60)
     container_h = max(240, max_ry + 50)
     container_x = 40 + DRAWIO_NODE_WIDTH + 90 if upstream_neighbors else 40
-    container_y = 40
+    container_y = 52 if parent_link else 40
+
+    header_obstacles: list[Rect] = [(container_x, container_y, container_w, header_h)]
+    if parent_link:
+        nav_label = f"← {html.escape(parent_label or '上位へ戻る', quote=True)}"
+        _add_vertex(
+            root,
+            _safe_id("nav", f"{net.id}_back"),
+            nav_label,
+            container_x,
+            12,
+            240,
+            28,
+            (
+                "rounded=1;whiteSpace=wrap;html=1;fillColor=#eff6ff;"
+                "strokeColor=#2563eb;fontColor=#1d4ed8;fontSize=11;fontStyle=1;"
+                "verticalAlign=middle;align=center;"
+            ),
+            parent="1",
+            link=parent_link,
+        )
+        header_obstacles.append((container_x, 12, 240, 28))
 
     net_cid = _safe_id("cnet", net.id)
     _add_vertex(
@@ -963,11 +1003,11 @@ def _build_l2_diagram(
         _node_style(NodeType.GROUP, header_height=header_h),
         parent="1",
         metadata=net.metadata,
+        link=parent_link,
     )
 
     cell_ids: dict[str, str] = {}
     abs_rects: dict[str, Rect] = {}
-    header_obstacles: list[Rect] = [(container_x, container_y, container_w, header_h)]
 
     for node in descendants:
         nx, ny = pos[node.id]
@@ -975,6 +1015,7 @@ def _build_l2_diagram(
         cell_ids[node.id] = cid
         abs_rects[node.id] = (container_x + nx, container_y + ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
         node_label = _format_box_label(node.name, node.metadata.get("comment", ""))
+        node_link = page_links.get(node.id) if (page_links and node.node_type == NodeType.NET) else None
         _add_vertex(
             root,
             cid,
@@ -986,6 +1027,7 @@ def _build_l2_diagram(
             _node_style(node.node_type),
             parent=net_cid,
             metadata=node.metadata,
+            link=node_link,
         )
 
     # Upstream-only cross-net neighbors placed to the left of the swimlane
@@ -1003,6 +1045,8 @@ def _build_l2_diagram(
             n_obj.metadata.get("comment", ""),
             fallback_paren="External/Other Net",
         )
+        target_net = nid if (page_links and nid in page_links) else _resolve_owning_net(graph, nid)
+        nbr_link = page_links.get(target_net) if (page_links and target_net) else None
         _add_vertex(
             root,
             cid,
@@ -1014,6 +1058,7 @@ def _build_l2_diagram(
             _node_style(NodeType.EXTERNAL),
             parent="1",
             metadata=n_obj.metadata,
+            link=nbr_link,
         )
 
     # Downstream / bidirectional cross-net neighbors placed to the right of the swimlane
@@ -1031,6 +1076,8 @@ def _build_l2_diagram(
             n_obj.metadata.get("comment", ""),
             fallback_paren="External/Other Net",
         )
+        target_net = nid if (page_links and nid in page_links) else _resolve_owning_net(graph, nid)
+        nbr_link = page_links.get(target_net) if (page_links and target_net) else None
         _add_vertex(
             root,
             cid,
@@ -1042,6 +1089,7 @@ def _build_l2_diagram(
             _node_style(NodeType.EXTERNAL),
             parent="1",
             metadata=n_obj.metadata,
+            link=nbr_link,
         )
 
     x_corridors, y_corridors = _build_corridors(list(abs_rects.values()) + header_obstacles)
@@ -1087,6 +1135,18 @@ def _write_mxfile(diagrams: list[ET.Element], path: Path) -> None:
     tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
+def _resolve_parent_nav(
+    graph: JobGraph,
+    net: JobNode,
+    page_links: dict[str, str],
+    l1_link: str,
+) -> tuple[str, str]:
+    parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
+    if parent_node and parent_node.node_type == NodeType.NET and parent_node.id in page_links:
+        return page_links[parent_node.id], f"親ネット: {parent_node.name}"
+    return l1_link, "L1 全体俯瞰へ戻る"
+
+
 def render_drawio(
     graph: JobGraph,
     out_dir: str | Path,
@@ -1102,10 +1162,20 @@ def render_drawio(
     if split_by == "single":
         page_ids = {net.id: _safe_id("page", net.id) for net in nets}
         page_links = {nid: f"data:page/id,{pid}" for nid, pid in page_ids.items()}
+        l1_link = "data:page/id,page_l1_overview"
         diagrams = [_build_l1_diagram(graph, page_links=page_links)]
         for net in nets:
+            p_link, p_label = _resolve_parent_nav(graph, net, page_links, l1_link)
             diagrams.append(
-                _build_l2_diagram(graph, net, diagram_id=page_ids[net.id], hide_recovery=hide_recovery)
+                _build_l2_diagram(
+                    graph,
+                    net,
+                    diagram_id=page_ids[net.id],
+                    hide_recovery=hide_recovery,
+                    page_links=page_links,
+                    parent_link=p_link,
+                    parent_label=p_label,
+                )
             )
         out_path = base / "all_in_one.drawio"
         _write_mxfile(diagrams, out_path)
@@ -1113,15 +1183,25 @@ def render_drawio(
         return written
 
     if split_by == "net":
-        page_links: dict[str, str] = {}
+        l1_page_links = {net.id: f"l2/{_safe_file_stem(net.id)}.drawio" for net in nets}
+        l2_page_links = {net.id: f"{_safe_file_stem(net.id)}.drawio" for net in nets}
+        l1_back = "../L1_overview.drawio"
         for net in nets:
-            rel = f"l2/{_safe_file_stem(net.id)}.drawio"
-            page_links[net.id] = rel
-            diag = _build_l2_diagram(graph, net, diagram_id=_safe_id("page", net.id), hide_recovery=hide_recovery)
+            rel = l1_page_links[net.id]
+            p_link, p_label = _resolve_parent_nav(graph, net, l2_page_links, l1_back)
+            diag = _build_l2_diagram(
+                graph,
+                net,
+                diagram_id=_safe_id("page", net.id),
+                hide_recovery=hide_recovery,
+                page_links=l2_page_links,
+                parent_link=p_link,
+                parent_label=p_label,
+            )
             out_path = base / rel
             _write_mxfile([diag], out_path)
             written.append(out_path)
-        l1_diag = _build_l1_diagram(graph, page_links=page_links)
+        l1_diag = _build_l1_diagram(graph, page_links=l1_page_links)
         l1_path = base / "L1_overview.drawio"
         _write_mxfile([l1_diag], l1_path)
         written.insert(0, l1_path)
@@ -1133,19 +1213,43 @@ def render_drawio(
         gid = graph.get_ancestor_group_id(net.id) or "UNGROUPED"
         nets_by_group.setdefault(gid, []).append(net)
 
-    page_links = {}
+    net_group_info: dict[str, tuple[str, str]] = {}
+    l1_page_links: dict[str, str] = {}
     for gid, grp_nets in sorted(nets_by_group.items()):
-        grp_file = f"groups/{_safe_file_stem(gid)}.drawio"
-        diagrams: list[ET.Element] = []
+        gstem = f"{_safe_file_stem(gid)}.drawio"
         for net in grp_nets:
             pid = _safe_id("page", net.id)
-            page_links[net.id] = f"{grp_file}#page_{pid}"
-            diagrams.append(_build_l2_diagram(graph, net, diagram_id=pid, hide_recovery=hide_recovery))
+            net_group_info[net.id] = (gstem, pid)
+            l1_page_links[net.id] = f"groups/{gstem}#page_{pid}"
+
+    l1_back = "../L1_overview.drawio"
+    for gid, grp_nets in sorted(nets_by_group.items()):
+        gstem = f"{_safe_file_stem(gid)}.drawio"
+        grp_file = f"groups/{gstem}"
+        local_l2_links = {
+            nid: (f"data:page/id,{pid}" if n_gstem == gstem else f"{n_gstem}#page_{pid}")
+            for nid, (n_gstem, pid) in net_group_info.items()
+        }
+        diagrams: list[ET.Element] = []
+        for net in grp_nets:
+            _, pid = net_group_info[net.id]
+            p_link, p_label = _resolve_parent_nav(graph, net, local_l2_links, l1_back)
+            diagrams.append(
+                _build_l2_diagram(
+                    graph,
+                    net,
+                    diagram_id=pid,
+                    hide_recovery=hide_recovery,
+                    page_links=local_l2_links,
+                    parent_link=p_link,
+                    parent_label=p_label,
+                )
+            )
         out_path = base / grp_file
         _write_mxfile(diagrams, out_path)
         written.append(out_path)
 
-    l1_diag = _build_l1_diagram(graph, page_links=page_links)
+    l1_diag = _build_l1_diagram(graph, page_links=l1_page_links)
     l1_path = base / "L1_overview.drawio"
     _write_mxfile([l1_diag], l1_path)
     written.insert(0, l1_path)

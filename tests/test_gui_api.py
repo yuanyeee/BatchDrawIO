@@ -103,6 +103,34 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         imp = self._json("GET", f"/api/graph/impact?node_id={watch_id}&direction=down")
         self.assertIn("/GRP_SALES/NET_DAILY_SALES/CALC_SALES", imp["downstream_nodes"])
         self.assertIn("/GRP_ACCT/NET_NIGHT_ACCT", imp["affected_nets"])
+        self.assertEqual(imp["start_root_net"], "/GRP_SALES/NET_DAILY_SALES")
+        self.assertIn("/GRP_ACCT/NET_NIGHT_ACCT", imp["downstream_nets"])
+        self.assertTrue(
+            any(
+                e["source_id"] == "/GRP_SALES/NET_DAILY_SALES"
+                and e["target_id"] == "/GRP_ACCT/NET_NIGHT_ACCT"
+                and e["direction"] == "down"
+                for e in imp["l1_highlight_edges"]
+            )
+        )
+
+        # Impact analysis starting from a Net must trace its descendant jobs' cross-net edges
+        sales_net_q = urllib.parse.quote("/GRP_SALES/NET_DAILY_SALES", safe="")
+        imp_net = self._json("GET", f"/api/graph/impact?node_id={sales_net_q}&direction=down")
+        self.assertIn("/GRP_ACCT/NET_NIGHT_ACCT", imp_net["downstream_nets"])
+        self.assertTrue(
+            any(
+                e["source_id"] == "/GRP_SALES/NET_DAILY_SALES"
+                and e["target_id"] == "/GRP_ACCT/NET_NIGHT_ACCT"
+                for e in imp_net["l1_highlight_edges"]
+            )
+        )
+
+        # Bidirectional impact must label upstream vs downstream edges distinctly
+        calc_q = urllib.parse.quote("/GRP_SALES/NET_DAILY_SALES/CALC_SALES", safe="")
+        imp_both = self._json("GET", f"/api/graph/impact?node_id={calc_q}&direction=both")
+        dirs = {e["direction"] for e in imp_both["highlight_edges"]}
+        self.assertEqual(dirs, {"up", "down"})
 
         # Orphan filter in tree
         orphan_tree = self._json("GET", "/api/graph/tree?filter=orphan")
