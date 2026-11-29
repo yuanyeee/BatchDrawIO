@@ -1,0 +1,75 @@
+name: BatchDrawIO CI
+
+on:
+  push:
+    branches: ["main"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.10", "3.12", "3.13"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Check GUI JavaScript syntax
+        run: |
+          node --check batchdrawio/gui/static/app.js
+          node --check batchdrawio/gui/static/svg_viewer.js
+
+  build-portable-zip:
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Windows portable ZIP
+        shell: powershell
+        run: powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1 -Mode embed
+
+      - name: Smoke test portable package and verify no private files
+        shell: powershell
+        run: |
+          cmd /c "dist\BatchDrawIO_Portable\start_gui.bat --help"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -c "import zipfile; z = zipfile.ZipFile('dist/BatchDrawIO_Portable_win64.zip'); names = z.namelist(); assert any(n.endswith('start_gui.bat') for n in names); assert any(n.endswith('python_embed/python.exe') for n in names); assert any(n.endswith('batchdrawio/__init__.py') for n in names); bad = [n for n in names if 'samples/Batch' in n or '__pycache__' in n or 'test_real_samples' in n]; assert not bad, bad; print('ZIP verified, entries:', len(names))"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BatchDrawIO_Portable_win64
+          path: dist/BatchDrawIO_Portable_win64.zip
+
+  release:
+    needs: build-portable-zip
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: BatchDrawIO_Portable_win64
+          path: dist
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/BatchDrawIO_Portable_win64.zip --generate-notes

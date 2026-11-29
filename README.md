@@ -15,7 +15,7 @@
   - A-AUTO（マスターCSV）: バージョン差異（A-AUTO 50 / Ver.7・8 / `mastercsv`）を JSON カラムマッピングで吸収（英語・日本語ヘッダ標準対応）。
 - **出力フォーマット選択（`--format drawio|mermaid|both`）**:
   - **draw.io XML (`.drawio`)**: `single`（タブ切替＋L1→L2ハイパーリンク）/ `group`（グループ別分割）/ `net`（ネット別分割）。1,000ジョブ以上でも軽快に閲覧・編集可能。
-  - **Mermaid + AI可読Markdown**: `INDEX.md` + `L1_overview.md` + `l2/<net>.md`（80ノード超自動分割＋直下にジョブ一覧Markdownテーブル付与）。
+  - **Mermaid + AI可読Markdown**: `INDEX.md` + `L1_overview.md` + `l2/<net>.md`（500ノード超自動分割＋直下にジョブ一覧Markdownテーブル付与）。
   - **Google Sheets / Excel台帳 (`ledger.csv`)**: `utf-8-sig`（BOM付きUTF-8）出力により文字化けせず即取り込み可能。孤立ジョブ候補フラグ（`Orphan_Flag`）自動付与。
   - **Unified IR (`ir.json`)**: AIや他ツールによる機械解析・差分比較用の中間データ。
 - **新旧トポロジーDiff (`diff` サブコマンド)**:
@@ -95,7 +95,7 @@ python -m batchdrawio gen-demo --out demo_1200 --nets 40 --jobs-per-net 30
 | `--mapping` | カラムマッピングJSONファイルパス | 内蔵デフォルト |
 | `--out` | 出力ディレクトリパス | 必須 |
 | `--format` | 出力形式（`drawio` / `mermaid` / `both`） | `both` |
-| `--split-by` | draw.io分割単位（`single` / `group` / `net`） | `group` |
+| `--split-by` | draw.io分割単位（`single` / `group` / `net`） | `single` |
 | `--hide-recovery` | リカバリージョブおよび異常時エッジを非表示にする | 無効 |
 | `--max-nodes` | Mermaid L2図の1ブロックあたり最大ノード数（超過時は自動分割） | `500` |
 | `--encoding` | 入力文字コード（`auto` / `cp932` / `utf-8` / `utf-8-sig`） | `auto` |

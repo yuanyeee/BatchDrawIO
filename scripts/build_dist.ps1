@@ -29,9 +29,11 @@ if ($Mode -eq "embed") {
     if (Test-Path $PkgDir) { Remove-Item -Recurse -Force $PkgDir }
     New-Item -ItemType Directory -Force -Path $PkgDir | Out-Null
 
-    # Copy application files
+    # Copy application files (only top-level public files under samples/)
     Copy-Item -Recurse -Force (Join-Path $RepoRoot "batchdrawio") (Join-Path $PkgDir "batchdrawio")
-    Copy-Item -Recurse -Force (Join-Path $RepoRoot "samples") (Join-Path $PkgDir "samples")
+    $SamplesDst = Join-Path $PkgDir "samples"
+    New-Item -ItemType Directory -Force -Path $SamplesDst | Out-Null
+    Get-ChildItem -Path (Join-Path $RepoRoot "samples") -File | Copy-Item -Destination $SamplesDst -Force
     Copy-Item -Recurse -Force (Join-Path $RepoRoot "docs") (Join-Path $PkgDir "docs")
     Copy-Item -Force (Join-Path $RepoRoot "start_gui.bat") $PkgDir
     Copy-Item -Force (Join-Path $RepoRoot "README.md") $PkgDir
@@ -66,6 +68,11 @@ if ($Mode -eq "embed") {
 }
 elseif ($Mode -eq "pyinstaller") {
     Write-Host "PyInstaller --onedir ビルドを開始します..."
+    $SamplesStage = Join-Path $OutRoot "_samples_stage"
+    if (Test-Path $SamplesStage) { Remove-Item -Recurse -Force $SamplesStage }
+    New-Item -ItemType Directory -Force -Path $SamplesStage | Out-Null
+    Get-ChildItem -Path (Join-Path $RepoRoot "samples") -File | Copy-Item -Destination $SamplesStage -Force
+
     Push-Location $RepoRoot
     try {
         python -m PyInstaller `
@@ -73,11 +80,12 @@ elseif ($Mode -eq "pyinstaller") {
             --onedir `
             --name BatchDrawIO `
             --add-data "batchdrawio\gui\static;batchdrawio\gui\static" `
-            --add-data "samples;samples" `
+            --add-data "$SamplesStage;samples" `
             --add-data "docs;docs" `
             batchdrawio\__main__.py
         Write-Host "ビルド完了: $(Join-Path $RepoRoot 'dist\BatchDrawIO')"
     } finally {
         Pop-Location
+        if (Test-Path $SamplesStage) { Remove-Item -Recurse -Force $SamplesStage }
     }
 }
