@@ -57,9 +57,23 @@ def _format_node_label(name: str, comment: str = "", suffix: str = "") -> str:
     return "<br/>".join(parts)
 
 
+def _is_deprecated(meta: dict) -> bool:
+    return bool(meta.get("old_master") or meta.get("pending_delete"))
+
+
 def _format_node_decl(node: JobNode) -> str:
     sid = safe_mermaid_id(node.id)
     cmt = str(node.metadata.get("comment") or "")
+    dep = _is_deprecated(node.metadata)
+    status_lbl = str(node.metadata.get("status_label") or "").strip()
+    if dep:
+        suffix = f"[{status_lbl}]" if status_lbl else "[旧マスタ]"
+        label = _format_node_label(node.name, cmt, suffix=suffix)
+        if node.node_type == NodeType.NET:
+            return f'    {sid}[["{label}"]]:::deprecated'
+        if node.node_type == NodeType.CONDITION:
+            return f'    {sid}{{{{"{label}"}}}}:::deprecated'
+        return f'    {sid}["{label}"]:::deprecated'
     if node.node_type == NodeType.NET:
         label = _format_node_label(node.name, cmt)
         return f'    {sid}[["{label}"]]:::subnet'
@@ -135,6 +149,7 @@ def _render_l1_overview(graph: JobGraph, out_path: Path, net_files: dict[str, st
         "```mermaid",
         "flowchart LR",
         "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
+        "    classDef deprecated fill:#e5e7eb,stroke:#6b7280,color:#4b5563,stroke-dasharray: 5 3;",
         "    classDef external stroke-dasharray: 5 5,fill:#f5f5f5,stroke:#666;",
     ]
 
@@ -149,13 +164,27 @@ def _render_l1_overview(graph: JobGraph, out_path: Path, net_files: dict[str, st
             continue
         lines.append(f'    subgraph {safe_mermaid_id(grp.id)} ["{_escape_label(grp.name)}"]')
         for net in grp_nets:
-            nlbl = _format_node_label(net.name, str(net.metadata.get("comment") or ""))
-            lines.append(f'        {safe_mermaid_id(net.id)}["{nlbl}"]:::subnet')
+            dep = _is_deprecated(net.metadata)
+            status_lbl = str(net.metadata.get("status_label") or "").strip()
+            nlbl = _format_node_label(
+                net.name,
+                str(net.metadata.get("comment") or ""),
+                suffix=(f"[{status_lbl or '旧マスタ'}]" if dep else ""),
+            )
+            cls = "deprecated" if dep else "subnet"
+            lines.append(f'        {safe_mermaid_id(net.id)}["{nlbl}"]:::{cls}')
         lines.append("    end")
 
     for net in nets_by_group.get(None, []):
-        nlbl = _format_node_label(net.name, str(net.metadata.get("comment") or ""))
-        lines.append(f'    {safe_mermaid_id(net.id)}["{nlbl}"]:::subnet')
+        dep = _is_deprecated(net.metadata)
+        status_lbl = str(net.metadata.get("status_label") or "").strip()
+        nlbl = _format_node_label(
+            net.name,
+            str(net.metadata.get("comment") or ""),
+            suffix=(f"[{status_lbl or '旧マスタ'}]" if dep else ""),
+        )
+        cls = "deprecated" if dep else "subnet"
+        lines.append(f'    {safe_mermaid_id(net.id)}["{nlbl}"]:::{cls}')
 
     for ext in externals:
         lines.append(_format_node_decl(ext))
@@ -251,10 +280,17 @@ def _render_l2_net(
         f"- **スケジュール**: `{net.metadata.get('schedule') or '-'}`",
         f"- **備考**: {net.metadata.get('comment') or '-'}",
         f"- **表示ジョブ数**: {len(descendants)}（リカバリー非表示: `{hide_recovery}`）",
+    ]
+    if net.metadata.get("status_detail"):
+        lines.append(
+            f"- **状態**: **{net.metadata.get('status_label') or '旧マスタ'}** — {net.metadata.get('status_detail')}"
+            f"（発効日: `{net.metadata.get('effective_date') or '-'}` / 実行区分: `{net.metadata.get('exec_class') or '-'}`）"
+        )
+    lines.extend([
         "",
         " | ".join(nav_links),
         "",
-    ]
+    ])
 
     if not all_nodes:
         lines.append("_このジョブネット配下に表示対象のジョブはありません。_")
@@ -271,6 +307,7 @@ def _render_l2_net(
                 "```mermaid",
                 "flowchart LR",
                 "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
+                "    classDef deprecated fill:#e5e7eb,stroke:#6b7280,color:#4b5563,stroke-dasharray: 5 3;",
                 "    classDef recovery fill:#f8cecc,stroke:#b85450,stroke-dasharray: 4 2;",
                 "    classDef condition fill:#fff2cc,stroke:#d6b656;",
                 "    classDef external fill:#f5f5f5,stroke:#666,stroke-dasharray: 5 5;",

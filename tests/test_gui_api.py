@@ -220,6 +220,51 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         da_warn = self._json("GET", "/api/da/preview?warnings_only=1")
         self.assertEqual(len(da_warn["rows"]), da_all["stats"]["warning_rows"])
 
+    def test_deprecated_old_master_and_pending_delete_gui_api(self) -> None:
+        csv_body = "\n".join([
+            "旧ﾏｽﾀ=(*),NET名,発効日,ﾈｯﾄﾜｰｸ略称,時間指定,ｼｽﾃﾑｸｵﾘﾌｧｲｱ,前提NET,JCL,実行区分,後続NET",
+            "*,NET01,210902,売上旧,0000,GRP1,,OLD_J1,3,",
+            ",NET01,261104,売上現行,0000,GRP1,,CUR_J1,3,",
+            ",NET_PEND,210902,廃止予定,0000,GRP1,NET01,PND_J1,削除まち,",
+        ])
+        up = self._json("POST", "/api/upload", {
+            "filename": "old_master_test.csv",
+            "content_base64": base64.b64encode(csv_body.encode("cp932")).decode("ascii"),
+        })
+        start = self._json("POST", "/api/convert", {
+            "source": "aauto",
+            "input": up["path"],
+            "include_old_master": True,
+            "emit_drawio": False,
+            "emit_mermaid": False,
+        })
+        for _ in range(50):
+            st = self._json("GET", f"/api/jobs/{start['job_id']}")
+            if st["status"] != "running":
+                break
+            time.sleep(0.05)
+
+        l1_all = self._json("GET", "/api/graph/l1?hide_deprecated=0")
+        self.assertEqual(len(l1_all["nets"]), 3)
+        l1_clean = self._json("GET", "/api/graph/l1?hide_deprecated=1")
+        self.assertEqual([n["id"] for n in l1_clean["nets"]], ["NET01"])
+
+        dep_tree = self._json("GET", "/api/graph/tree?filter=deprecated")
+        dep_ids = {item["id"] for item in dep_tree["items"]}
+        self.assertIn("NET01@OLD_210902", dep_ids)
+        self.assertIn("NET_PEND", dep_ids)
+
+        detail = self._json("GET", "/api/graph/node?id=NET01%40OLD_210902")
+        self.assertTrue(detail["deprecated"])
+        self.assertEqual(detail["status_label"], "旧マスタ (*)")
+        self.assertEqual(detail["metadata"]["exec_class_desc"], "サーバー夜NET")
+        self.assertIn("灰色の行は旧マスタになります。今は使用されていません。", detail["metadata"]["status_detail"])
+
+        _, _, index_bytes = self._req("GET", "/", token=None)
+        index_html = index_bytes.decode("utf-8")
+        self.assertIn("項目説明", index_html)
+        self.assertIn("ホスト夜NET", index_html)
+
 
 if __name__ == "__main__":
     unittest.main()

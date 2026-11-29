@@ -31,6 +31,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             jobs_csv=args.jobs,
             mapping_path=args.mapping,
             encoding=args.encoding,
+            include_old_master=not getattr(args, "exclude_old_master", False),
         )
     else:
         print(f"Unsupported source: {args.source}", file=sys.stderr)
@@ -227,6 +228,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_conv.add_argument("--format", choices=["drawio", "mermaid", "both"], default="both", help="出力形式")
     p_conv.add_argument("--split-by", choices=["single", "group", "net"], default="single", help="draw.io分割単位")
     p_conv.add_argument("--hide-recovery", action="store_true", help="リカバリージョブ・異常エッジを非表示")
+    p_conv.add_argument("--exclude-old-master", action="store_true", help="A-AUTOの旧マスタ=(*)行を除外する")
     p_conv.add_argument("--max-nodes", type=int, default=500, help="Mermaid L2図の1ブロック最大ノード数")
     p_conv.add_argument("--encoding", default="auto", help="入力文字コード (auto/cp932/utf-8)")
     p_conv.add_argument("--emit-ir", action="store_true", help="ir.jsonを出力")

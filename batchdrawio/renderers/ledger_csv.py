@@ -82,7 +82,7 @@ def render_ledger_csv(graph: JobGraph, out_path: str | Path) -> Path:
                 "",
                 "",
                 "",
-                "未着手",
+                "旧マスタ(*)" if node.metadata.get("old_master") else ("削除まち" if node.metadata.get("pending_delete") else "未着手"),
             ])
 
     return dest

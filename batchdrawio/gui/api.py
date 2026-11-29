@@ -75,6 +75,10 @@ def _resolve_root_net(graph: JobGraph, node_id: str) -> Optional[str]:
     return top_net
 
 
+def _is_deprecated_node(node: Optional[JobNode]) -> bool:
+    return bool(node and (node.metadata.get("old_master") or node.metadata.get("pending_delete")))
+
+
 def _parse_source(
     source: str,
     input_path: str,
@@ -82,6 +86,7 @@ def _parse_source(
     sheet_name: Optional[str] = None,
     mapping_path: Optional[str] = None,
     encoding: str = "auto",
+    include_old_master: bool = True,
 ) -> JobGraph:
     if source == "jp1":
         return parse_jp1_file(input_path, encoding=encoding)
@@ -93,6 +98,7 @@ def _parse_source(
             jobs_csv=jobs_path or None,
             mapping_path=mapping_path or None,
             encoding=encoding,
+            include_old_master=include_old_master,
         )
     if source == "ir":
         return JobGraph.from_json(read_text_safe(input_path, encoding="utf-8"))
@@ -131,9 +137,13 @@ def _load_sample_graph(sample_name: str, state: GuiState) -> tuple[JobGraph, str
     raise ValueError(f"不明なサンプル名です: {sample_name}")
 
 
-def _build_l1_payload(graph: JobGraph) -> dict[str, Any]:
+def _build_l1_payload(graph: JobGraph, hide_deprecated: bool = False) -> dict[str, Any]:
     groups = sorted(graph.get_groups(), key=lambda n: n.name)
-    nets = sorted(graph.get_root_nets(), key=lambda n: n.name)
+    nets = [
+        n for n in sorted(graph.get_root_nets(), key=lambda n: n.name)
+        if not (hide_deprecated and _is_deprecated_node(n))
+    ]
+    visible_net_ids = {n.id for n in nets}
     externals = sorted(
         [n for n in graph.nodes.values() if n.node_type == NodeType.EXTERNAL],
         key=lambda n: n.name,
@@ -144,24 +154,36 @@ def _build_l1_payload(graph: JobGraph) -> dict[str, Any]:
         gid = graph.get_ancestor_group_id(net.id)
         nets_by_group.setdefault(gid, []).append(net)
 
-    l1_edges: list[dict[str, str]] = []
+    l1_edges: list[dict[str, Any]] = []
     raw_l1_edges: list[JobEdge] = []
     seen_l1: set[tuple[str, str, str]] = set()
     for e in graph.edges:
         s_net = _resolve_root_net(graph, e.source_id)
         t_net = _resolve_root_net(graph, e.target_id)
-        if s_net and t_net and s_net != t_net:
-            key = (s_net, t_net, e.label)
-            if key not in seen_l1:
-                seen_l1.add(key)
-                edge_obj = JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label)
-                raw_l1_edges.append(edge_obj)
-                l1_edges.append({
-                    "source_id": s_net,
-                    "target_id": t_net,
-                    "edge_type": EdgeType.CROSS_NET.value,
-                    "label": e.label,
-                })
+        if not (s_net and t_net and s_net != t_net):
+            continue
+        if hide_deprecated:
+            sn = graph.nodes.get(s_net)
+            tn = graph.nodes.get(t_net)
+            if _is_deprecated_node(sn) or _is_deprecated_node(tn):
+                continue
+        if (s_net not in visible_net_ids and graph.nodes.get(s_net) not in externals) or (
+            t_net not in visible_net_ids and graph.nodes.get(t_net) not in externals
+        ):
+            continue
+        key = (s_net, t_net, e.label)
+        if key not in seen_l1:
+            seen_l1.add(key)
+            edge_obj = JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label)
+            raw_l1_edges.append(edge_obj)
+            is_dep_edge = _is_deprecated_node(graph.nodes.get(s_net)) or _is_deprecated_node(graph.nodes.get(t_net))
+            l1_edges.append({
+                "source_id": s_net,
+                "target_id": t_net,
+                "edge_type": EdgeType.CROSS_NET.value,
+                "label": e.label,
+                "deprecated": is_dep_edge,
+            })
 
     group_boxes: list[dict[str, Any]] = []
     net_boxes: list[dict[str, Any]] = []
@@ -254,14 +276,22 @@ def _build_l1_payload(graph: JobGraph) -> dict[str, Any]:
     }
 
 
-def _build_l2_payload(graph: JobGraph, net_id: str, hide_recovery: bool) -> dict[str, Any]:
+def _build_l2_payload(
+    graph: JobGraph,
+    net_id: str,
+    hide_recovery: bool,
+    hide_deprecated: bool = False,
+) -> dict[str, Any]:
     net = graph.nodes.get(net_id)
     if net is None or net.node_type != NodeType.NET:
         raise KeyError(f"ジョブネット/ネットワークが見つかりません: {net_id}")
 
+    net_is_dep = _is_deprecated_node(net)
     descendants = graph.get_children(net.id)
     if hide_recovery:
         descendants = [n for n in descendants if n.node_type != NodeType.RECOVERY]
+    if hide_deprecated and not net_is_dep:
+        descendants = [n for n in descendants if not _is_deprecated_node(n)]
 
     local_ids = {n.id for n in descendants}
     relevant_edges: list[JobEdge] = []
@@ -270,13 +300,18 @@ def _build_l2_payload(graph: JobGraph, net_id: str, hide_recovery: bool) -> dict
         if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
             continue
         if edge.source_id in local_ids or edge.target_id in local_ids:
-            if hide_recovery:
-                s_node = graph.nodes.get(edge.source_id)
-                t_node = graph.nodes.get(edge.target_id)
-                if (s_node and s_node.node_type == NodeType.RECOVERY) or (
-                    t_node and t_node.node_type == NodeType.RECOVERY
-                ):
-                    continue
+            s_node = graph.nodes.get(edge.source_id)
+            t_node = graph.nodes.get(edge.target_id)
+            if hide_recovery and (
+                (s_node and s_node.node_type == NodeType.RECOVERY)
+                or (t_node and t_node.node_type == NodeType.RECOVERY)
+            ):
+                continue
+            if hide_deprecated and not net_is_dep and (
+                (edge.source_id not in local_ids and _is_deprecated_node(s_node))
+                or (edge.target_id not in local_ids and _is_deprecated_node(t_node))
+            ):
+                continue
             relevant_edges.append(edge)
             if edge.source_id not in local_ids:
                 neighbor_ids.add(edge.source_id)
@@ -322,12 +357,21 @@ def _build_l2_payload(graph: JobGraph, net_id: str, hide_recovery: bool) -> dict
             "metadata": n_obj.metadata,
         })
 
-    edges_out = [e.to_dict() for e in relevant_edges]
+    edges_out = []
+    for e in relevant_edges:
+        ed = e.to_dict()
+        ed["deprecated"] = (
+            net_is_dep
+            or _is_deprecated_node(graph.nodes.get(e.source_id))
+            or _is_deprecated_node(graph.nodes.get(e.target_id))
+        )
+        edges_out.append(ed)
 
     # Build Mermaid snippet for AI copy / preview
     mmd_lines = [
         "flowchart LR",
         "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
+        "    classDef deprecated fill:#e5e7eb,stroke:#6b7280,color:#4b5563,stroke-dasharray: 5 3;",
         "    classDef recovery fill:#f8cecc,stroke:#b85450,stroke-dasharray: 4 2;",
         "    classDef condition fill:#fff2cc,stroke:#d6b656;",
         "    classDef external fill:#f5f5f5,stroke:#666,stroke-dasharray: 5 5;",
@@ -489,6 +533,7 @@ def _build_focus_payload(
     mode: str,
     net_id: str = "",
     hide_recovery: bool = False,
+    hide_deprecated: bool = False,
 ) -> dict[str, Any]:
     """Build a compact re-laid-out L1 or L2 subgraph containing only impact-related nodes."""
     impact = _compute_impact(graph, node_id, direction)
@@ -501,7 +546,10 @@ def _build_focus_payload(
             if rn:
                 focus_roots.add(rn)
         groups = sorted(graph.get_groups(), key=lambda n: n.name)
-        nets = sorted([n for n in graph.get_root_nets() if n.id in focus_roots], key=lambda n: n.name)
+        nets = [
+            n for n in sorted([n for n in graph.get_root_nets() if n.id in focus_roots], key=lambda n: n.name)
+            if not (hide_deprecated and _is_deprecated_node(n))
+        ]
         externals = sorted(
             [n for n in graph.nodes.values() if n.node_type == NodeType.EXTERNAL and n.id in focus_roots],
             key=lambda n: n.name,
@@ -510,18 +558,26 @@ def _build_focus_payload(
         for net in nets:
             nets_by_group.setdefault(graph.get_ancestor_group_id(net.id), []).append(net)
 
-        l1_edges: list[dict[str, str]] = []
+        l1_edges: list[dict[str, Any]] = []
         raw_l1_edges: list[JobEdge] = []
         seen_l1: set[tuple[str, str, str]] = set()
         for e in graph.edges:
             s_net = _resolve_root_net(graph, e.source_id)
             t_net = _resolve_root_net(graph, e.target_id)
             if s_net and t_net and s_net != t_net and s_net in focus_roots and t_net in focus_roots:
+                if hide_deprecated and (_is_deprecated_node(graph.nodes.get(s_net)) or _is_deprecated_node(graph.nodes.get(t_net))):
+                    continue
                 key = (s_net, t_net, e.label)
                 if key not in seen_l1:
                     seen_l1.add(key)
                     raw_l1_edges.append(JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label))
-                    l1_edges.append({"source_id": s_net, "target_id": t_net, "edge_type": EdgeType.CROSS_NET.value, "label": e.label})
+                    l1_edges.append({
+                        "source_id": s_net,
+                        "target_id": t_net,
+                        "edge_type": EdgeType.CROSS_NET.value,
+                        "label": e.label,
+                        "deprecated": _is_deprecated_node(graph.nodes.get(s_net)) or _is_deprecated_node(graph.nodes.get(t_net)),
+                    })
 
         group_boxes: list[dict[str, Any]] = []
         net_boxes: list[dict[str, Any]] = []
@@ -582,10 +638,13 @@ def _build_focus_payload(
     net = graph.nodes.get(net_id)
     if net is None or net.node_type != NodeType.NET:
         raise KeyError(f"ジョブネット/ネットワークが見つかりません: {net_id}")
+    net_is_dep = _is_deprecated_node(net)
     active_or_nets = active_ids | set(impact["affected_nets"])
     descendants = [n for n in graph.get_children(net.id) if n.id in active_or_nets]
     if hide_recovery:
         descendants = [n for n in descendants if n.node_type != NodeType.RECOVERY]
+    if hide_deprecated and not net_is_dep:
+        descendants = [n for n in descendants if not _is_deprecated_node(n)]
     local_ids = {n.id for n in descendants}
     relevant_edges: list[JobEdge] = []
     neighbor_ids: set[str] = set()
@@ -595,6 +654,11 @@ def _build_focus_payload(
         if (edge.source_id in local_ids and edge.target_id in active_or_nets) or (
             edge.target_id in local_ids and edge.source_id in active_or_nets
         ):
+            if hide_deprecated and not net_is_dep and (
+                (edge.source_id not in local_ids and _is_deprecated_node(graph.nodes.get(edge.source_id)))
+                or (edge.target_id not in local_ids and _is_deprecated_node(graph.nodes.get(edge.target_id)))
+            ):
+                continue
             relevant_edges.append(edge)
             if edge.source_id not in local_ids:
                 neighbor_ids.add(edge.source_id)
@@ -639,13 +703,15 @@ def _build_focus_payload(
 
 
 def _node_detail_dict(graph: JobGraph, node: JobNode, orphans: set[str]) -> dict[str, Any]:
-    def _edge_peer(nid: str, edge_type: EdgeType) -> dict[str, str]:
+    def _edge_peer(nid: str, edge_type: EdgeType) -> dict[str, Any]:
         peer = graph.nodes.get(nid)
         return {
             "id": nid,
             "name": peer.name if peer else nid,
             "comment": str(peer.metadata.get("comment") or "").strip() if peer else "",
             "type": edge_type.value,
+            "deprecated": _is_deprecated_node(peer),
+            "status_label": str(peer.metadata.get("status_label") or "") if peer else "",
         }
 
     preds = [_edge_peer(e.source_id, e.edge_type) for e in graph.edges if e.target_id == node.id]
@@ -659,6 +725,8 @@ def _node_detail_dict(graph: JobGraph, node: JobNode, orphans: set[str]) -> dict
         "is_orphan": node.id in orphans,
         "over_30b": byte_len > 30,
         "byte_len_cp932": byte_len,
+        "deprecated": _is_deprecated_node(node),
+        "status_label": str(node.metadata.get("status_label") or ""),
         "metadata": node.metadata,
         "predecessors": preds,
         "successors": succs,
@@ -806,6 +874,7 @@ def handle_api(
                         sheet_name=body.get("sheet"),
                         mapping_path=body.get("mapping"),
                         encoding=str(body.get("encoding") or "auto"),
+                        include_old_master=bool(body.get("include_old_master", True)),
                     )
                     label = f"{source}: {Path(input_path).name}"
                     state.set_graph(graph, label)
@@ -885,9 +954,14 @@ def handle_api(
             q = (query.get("q", [""])[0] or "").strip().lower()
             flt = (query.get("filter", ["all"])[0] or "all").strip()
             net_id = (query.get("net_id", [""])[0] or "").strip()
+            hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
 
             if net_id and not q and flt == "all":
+                parent_net = graph.nodes.get(net_id)
+                parent_is_dep = _is_deprecated_node(parent_net)
                 children = sorted(graph.get_children(net_id), key=lambda n: n.name)
+                if hide_dep and not parent_is_dep:
+                    children = [c for c in children if not _is_deprecated_node(c)]
                 items = []
                 for c in children:
                     d = _node_detail_dict(graph, c, orphans)
@@ -902,7 +976,10 @@ def handle_api(
 
             if not q and flt == "all":
                 groups = sorted(graph.get_groups(), key=lambda n: n.name)
-                nets = sorted(graph.get_root_nets(), key=lambda n: n.name)
+                nets = [
+                    n for n in sorted(graph.get_root_nets(), key=lambda n: n.name)
+                    if not (hide_dep and _is_deprecated_node(n))
+                ]
                 return _json_resp(200, {
                     "mode": "hierarchy",
                     "groups": [{"id": g.id, "name": g.name} for g in groups],
@@ -912,6 +989,8 @@ def handle_api(
                             "name": n.name,
                             "group_id": graph.get_ancestor_group_id(n.id),
                             "child_count": len(graph.get_children(n.id)),
+                            "deprecated": _is_deprecated_node(n),
+                            "status_label": str(n.metadata.get("status_label") or ""),
                         }
                         for n in nets
                     ],
@@ -920,6 +999,8 @@ def handle_api(
             # Search / Filter mode
             matched: list[dict[str, Any]] = []
             for node in sorted(graph.nodes.values(), key=lambda item: item.id):
+                if hide_dep and _is_deprecated_node(node):
+                    continue
                 if flt == "orphan" and node.id not in orphans:
                     continue
                 if flt == "recovery" and node.node_type != NodeType.RECOVERY:
@@ -927,6 +1008,8 @@ def handle_api(
                 if flt == "condition" and node.node_type != NodeType.CONDITION:
                     continue
                 if flt == "external" and node.node_type != NodeType.EXTERNAL:
+                    continue
+                if flt == "deprecated" and not _is_deprecated_node(node):
                     continue
                 if flt == "warn30b" and (
                     node.node_type == NodeType.EXTERNAL
@@ -940,6 +1023,7 @@ def handle_api(
                         str(node.metadata.get("command") or ""),
                         str(node.metadata.get("host") or ""),
                         str(node.metadata.get("comment") or ""),
+                        str(node.metadata.get("status_label") or ""),
                     ]).lower()
                     if q not in hay:
                         continue
@@ -967,7 +1051,8 @@ def handle_api(
             graph, _ = state.get_graph()
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
-            return _json_resp(200, _build_l1_payload(graph))
+            hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
+            return _json_resp(200, _build_l1_payload(graph, hide_deprecated=hide_dep))
 
         if method == "GET" and path == "/api/graph/l2":
             graph, _ = state.get_graph()
@@ -975,12 +1060,13 @@ def handle_api(
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             net_id = query.get("net_id", [""])[0]
             hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
-            cache_key = (net_id, hide_rec)
+            hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
+            cache_key = (net_id, hide_rec, hide_dep)
             with state.lock:
                 cached = state.l2_cache.get(cache_key)
             if cached is not None:
                 return _json_resp(200, cached)
-            payload = _build_l2_payload(graph, net_id, hide_recovery=hide_rec)
+            payload = _build_l2_payload(graph, net_id, hide_recovery=hide_rec, hide_deprecated=hide_dep)
             with state.lock:
                 state.l2_cache[cache_key] = payload
             return _json_resp(200, payload)
@@ -1002,7 +1088,8 @@ def handle_api(
             mode = query.get("mode", ["l1"])[0]
             net_id = query.get("net_id", [""])[0]
             hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
-            return _json_resp(200, _build_focus_payload(graph, nid, direction, mode, net_id=net_id, hide_recovery=hide_rec))
+            hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
+            return _json_resp(200, _build_focus_payload(graph, nid, direction, mode, net_id=net_id, hide_recovery=hide_rec, hide_deprecated=hide_dep))
 
         if method == "POST" and path == "/api/diff":
             def resolve_side(side: dict[str, Any]) -> JobGraph:

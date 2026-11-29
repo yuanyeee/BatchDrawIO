@@ -53,7 +53,7 @@ class GuiState:
 
         self.graph: Optional[JobGraph] = None
         self.source_label: str = ""
-        self.l2_cache: dict[tuple[str, bool], dict[str, Any]] = {}
+        self.l2_cache: dict[tuple[str, bool, bool], dict[str, Any]] = {}
         self.jobs: dict[str, ConvertJob] = {}
         self.allowed_dirs: set[Path] = {self.uploads_dir, self.default_out_dir}
         if self.samples_dir.exists():

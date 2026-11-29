@@ -189,6 +189,7 @@
       emit_ledger: $("#chkLedger").checked,
       emit_ir: $("#chkIr").checked,
       hide_recovery: $("#chkHideRecovery").checked,
+      include_old_master: $("#chkIncludeOldMaster") ? $("#chkIncludeOldMaster").checked : true,
       split_by: $("#convSplitBy").value,
       max_nodes: Number($("#convMaxNodes").value || 500),
     };
@@ -238,17 +239,19 @@
   // EXPLORER
   async function refreshExplorerData() {
     CURRENT_NODE_ID = null;
+    SAVED_L1_VIEWPORT = null;
     $("#impactMode").value = "off";
     EXPANDED_NETS.clear();
-    await Promise.all([loadTree(), showL1()]);
+    await Promise.all([loadTree(), showL1({ resetZoom: true })]);
   }
 
   async function loadTree() {
     const q = $("#treeSearch").value.trim();
     const flt = CURRENT_TREE_FILTER;
+    const hideDep = $("#expHideDeprecated")?.checked ? "1" : "0";
     const container = $("#treeContainer");
     try {
-      const data = await apiFetch(`/api/graph/tree?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(flt)}`);
+      const data = await apiFetch(`/api/graph/tree?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(flt)}&hide_deprecated=${hideDep}`);
       container.innerHTML = "";
       if (data.mode === "search") {
         if (!data.items.length) {
@@ -273,7 +276,10 @@
         const nRow = document.createElement("div");
         nRow.className = "tree-row";
         nRow.dataset.treeId = net.id;
-        nRow.innerHTML = `<span>▶ ${escapeHtml(net.name)}</span><span class="tree-tag">${net.child_count || 0}</span>`;
+        const depBadge = net.deprecated
+          ? `<span class="tree-tag tag-deprecated">${escapeHtml(net.status_label || "旧マスタ")}</span> `
+          : "";
+        nRow.innerHTML = `<span>▶ ${escapeHtml(net.name)}</span><span>${depBadge}<span class="tree-tag">${net.child_count || 0}</span></span>`;
         const jobBox = document.createElement("div");
         jobBox.className = "tree-children";
         jobBox.style.display = "none";
@@ -289,7 +295,7 @@
             EXPANDED_NETS.add(net.id);
             nRow.querySelector("span").textContent = `▼ ${net.name}`;
             if (!jobBox.dataset.loaded) {
-              const res = await apiFetch(`/api/graph/tree?net_id=${encodeURIComponent(net.id)}`);
+              const res = await apiFetch(`/api/graph/tree?net_id=${encodeURIComponent(net.id)}&hide_deprecated=${hideDep}`);
               for (const c of res.items || []) {
                 if (c.node_type === "net") jobBox.appendChild(buildExpandableNet(c));
                 else jobBox.appendChild(createNodeTreeRow(c, false));
@@ -335,7 +341,8 @@
     row.className = "tree-row";
     row.dataset.treeId = item.id;
     let tagHtml = "";
-    if (item.is_orphan) tagHtml = '<span class="tree-tag tag-orphan">孤立</span>';
+    if (item.deprecated) tagHtml = `<span class="tree-tag tag-deprecated">${escapeHtml(item.status_label || "旧マスタ")}</span>`;
+    else if (item.is_orphan) tagHtml = '<span class="tree-tag tag-orphan">孤立</span>';
     else if (item.node_type === "recovery") tagHtml = '<span class="tree-tag tag-recovery">回復</span>';
     else if (item.node_type === "condition") tagHtml = '<span class="tree-tag tag-condition">監視</span>';
     else if (item.over_30b) tagHtml = '<span class="tree-tag tag-recovery">30B超</span>';
@@ -365,9 +372,15 @@
   let CURRENT_PARENT_NET_ID = null;
   let IS_FOCUSED_VIEW = false;
   let LAST_IMPACT = null;
+  let SAVED_L1_VIEWPORT = null;
 
-  async function showL1() {
-    const data = await apiFetch("/api/graph/l1");
+  async function showL1(opts = {}) {
+    const prevNetId = CURRENT_VIEW.mode === "l2" ? CURRENT_VIEW.netId : null;
+    if (CURRENT_VIEW.mode === "l1" && !IS_FOCUSED_VIEW && !opts.resetZoom && VIEWER.nodeBoxes.length) {
+      SAVED_L1_VIEWPORT = VIEWER.getViewport();
+    }
+    const hideDep = $("#expHideDeprecated")?.checked ? "1" : "0";
+    const data = await apiFetch(`/api/graph/l1?hide_deprecated=${hideDep}`);
     CURRENT_VIEW = { mode: "l1", netId: null };
     CURRENT_PARENT_NET_ID = null;
     IS_FOCUSED_VIEW = false;
@@ -377,21 +390,32 @@
     $("#btnViewL1").classList.remove("btn-outline");
     $("#mermaidPanel").style.display = "none";
     $("#svgViewport").style.display = "block";
-    VIEWER.renderL1(data);
+    const restoreVp = (!opts.resetZoom && SAVED_L1_VIEWPORT) ? SAVED_L1_VIEWPORT : null;
+    VIEWER.renderL1(data, { restoreViewport: restoreVp });
+    if (prevNetId && (!restoreVp || !VIEWER.isNodeInViewport(prevNetId))) {
+      VIEWER.centerOnNode(prevNetId);
+    }
     await applyImpactIfActive();
   }
 
   async function showL2(netId) {
+    if (CURRENT_VIEW.mode === "l1" && !IS_FOCUSED_VIEW && VIEWER.nodeBoxes.length) {
+      SAVED_L1_VIEWPORT = VIEWER.getViewport();
+    }
     const hideRec = $("#expHideRecovery").checked ? "1" : "0";
-    const data = await apiFetch(`/api/graph/l2?net_id=${encodeURIComponent(netId)}&hide_recovery=${hideRec}`);
+    const hideDep = $("#expHideDeprecated")?.checked ? "1" : "0";
+    const data = await apiFetch(`/api/graph/l2?net_id=${encodeURIComponent(netId)}&hide_recovery=${hideRec}&hide_deprecated=${hideDep}`);
     CURRENT_VIEW = { mode: "l2", netId };
     CURRENT_PARENT_NET_ID = data.net.parent_net_id || null;
     IS_FOCUSED_VIEW = false;
     $("#btnViewParentNet").style.display = CURRENT_PARENT_NET_ID ? "inline-block" : "none";
     const netComment = (data.net.metadata?.comment || "").trim();
+    const depPrefix = (data.net.metadata?.old_master || data.net.metadata?.pending_delete)
+      ? `【${data.net.metadata?.status_label || "旧マスタ"}】`
+      : "";
     $("#l2Breadcrumb").textContent = netComment
-      ? `L2 詳細: ${data.net.name} (${netComment})`
-      : `L2 詳細: ${data.net.name}`;
+      ? `L2 詳細: ${depPrefix}${data.net.name} (${netComment})`
+      : `L2 詳細: ${depPrefix}${data.net.name}`;
     $("#btnViewL1").classList.remove("btn-primary");
     $("#btnViewL1").classList.add("btn-outline");
     $("#mermaidCodeBox").textContent = data.mermaid || "";
@@ -407,38 +431,113 @@
     const m = detail.metadata || {};
 
     const warnBadges = [];
+    if (detail.deprecated) warnBadges.push(`<span class="tree-tag tag-deprecated">${escapeHtml(detail.status_label || m.status_label || "旧マスタ")}</span>`);
     if (detail.is_orphan) warnBadges.push('<span class="tree-tag tag-orphan">孤立ジョブ候補</span>');
     if (detail.over_30b) warnBadges.push(`<span class="tree-tag tag-recovery">30バイト超過 (${detail.byte_len_cp932}B)</span>`);
+
+    const EXEC_CLASS_DESC = {
+      "1": "ホスト夜NET",
+      "2": "ホスト昼NET",
+      "3": "サーバー夜NET",
+      "4": "サーバー昼NET",
+      X: "スケジュールなし",
+      "削除まち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
+      "削除待ち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
+    };
 
     const makeLinkList = (items) => {
       if (!items || !items.length) return '<span class="muted">なし</span>';
       return `<ul class="link-list">${items.map((x) => {
         const sub = x.comment ? x.comment : x.type;
-        return `<li><button class="btn-link jump-node-btn" data-nid="${escapeHtml(x.id)}">${escapeHtml(x.name)}</button> <span class="muted" title="${escapeHtml(x.type)}">(${escapeHtml(sub)})</span></li>`;
+        const depMark = x.deprecated ? '<span class="tree-tag tag-deprecated">旧</span> ' : "";
+        return `<li>${depMark}<button class="btn-link jump-node-btn" data-nid="${escapeHtml(x.id)}">${escapeHtml(x.name)}</button> <span class="muted" title="${escapeHtml(x.type)}">(${escapeHtml(sub)})</span></li>`;
       }).join("")}</ul>`;
     };
+
+    const depBanner = (detail.deprecated || m.status_detail)
+      ? `<div class="status-banner-deprecated"><strong>${escapeHtml(m.status_label || "旧マスタ / 削除まち")}</strong><div>${escapeHtml(m.status_detail || "灰色の行は旧マスタになります。今は使用されていません。")}</div></div>`
+      : "";
+
+    const rawExec = String(m.exec_class || "").trim();
+    const execDesc = m.exec_class_desc || EXEC_CLASS_DESC[rawExec.toUpperCase() === "X" ? "X" : rawExec] || "";
+    const execText = rawExec ? (execDesc ? `${rawExec} → ${execDesc}` : rawExec) : "";
+    const statusExecText = m.status_label
+      ? `${m.status_label}${execText ? ` / ${execText}` : ""}`
+      : (execText ? `現行 (${execText})` : "現行");
+
+    const effText = m.effective_date ? `${m.effective_date}（登録日 or 変更開始日）` : "-";
+    const envText = m.environment ? `${m.environment}（システムクオリファイア）` : (m.host || "-");
+    const schedRaw = String(m.schedule || "").trim();
+    const schedText = schedRaw === "0000"
+      ? "0000（時間指定なし）"
+      : (schedRaw ? `${schedRaw}（設定時間で起動）` : "-");
+    const dataWaitRaw = String(m.data_wait || m.trigger_type || "").trim();
+    const dataWaitText = dataWaitRaw ? `${dataWaitRaw}（フラグ解除で起動）` : "なし";
+    const jclOrCmdHtml = (detail.node_type === "net" && m.jcl_count)
+      ? `${escapeHtml(String(m.jcl_count))} JOB（最大15JOB設定可能）`
+      : `<code>${escapeHtml(m.command || m.trigger_cond || "-")}</code>`;
 
     body.innerHTML = `
       <div><strong>${escapeHtml(detail.name)}</strong> ${warnBadges.join(" ")}</div>
       <div class="muted">${escapeHtml(detail.id)}</div>
+      ${depBanner}
       <div class="btn-group mt-8">
-        <button id="btnTraceImpactDown" class="btn btn-xs btn-primary">このジョブの下流影響を見る</button>
+        <button id="btnTraceImpactDown" class="btn btn-xs btn-outline">このジョブの下流影響を見る</button>
         <button id="btnTraceImpactBoth" class="btn btn-xs btn-outline">前後すべて</button>
       </div>
       <div id="impactSummaryBox" class="mt-8" style="display:none; padding:8px; border-radius:6px; background:#f8fafc; border:1px solid #cbd5e1; font-size:12px;"></div>
       <table class="kv-table mt-12">
+        <tr><th>状態/実行区分</th><td>${escapeHtml(statusExecText)}</td></tr>
+        <tr><th>発効日</th><td>${escapeHtml(effText)}</td></tr>
+        <tr><th>環境/ホスト</th><td>${escapeHtml(envText)}</td></tr>
+        <tr><th>時間指定</th><td>${escapeHtml(schedText)}</td></tr>
+        <tr><th>データ待ちID</th><td>${escapeHtml(dataWaitText)}</td></tr>
+        <tr><th>JCL/コマンド</th><td>${jclOrCmdHtml}</td></tr>
         <tr><th>種別</th><td>${escapeHtml(detail.node_type)} (${escapeHtml(m.jp1_ty || "-")})</td></tr>
-        <tr><th>コマンド</th><td><code>${escapeHtml(m.command || m.trigger_cond || "-")}</code></td></tr>
-        <tr><th>ホスト</th><td>${escapeHtml(m.host || "-")}</td></tr>
-        <tr><th>スケジュール</th><td>${escapeHtml(m.schedule || "-")}</td></tr>
         <tr><th>コメント</th><td>${escapeHtml(m.comment || "-")}</td></tr>
       </table>
-      <div class="mt-12"><strong>先行ノード</strong>${makeLinkList(detail.predecessors)}</div>
-      <div class="mt-8"><strong>後続ノード</strong>${makeLinkList(detail.successors)}</div>
+      <div class="mt-12"><strong>先行ノード（前提NET）</strong> <small class="muted">終了後に起動・最大8NET</small>${makeLinkList(detail.predecessors)}</div>
+      <div class="mt-8"><strong>後続ノード（直下のみ）</strong> <small class="muted">当NETを前提に持つNET</small>${makeLinkList(detail.successors)}</div>
+      <details class="field-guide-box mt-12">
+        <summary>◆ 項目説明（A-AUTO 定義ガイド）</summary>
+        <dl class="field-guide-list">
+          <dt>NET名 / 発効日</dt>
+          <dd>登録日 または 変更開始日</dd>
+          <dt>ﾃﾞｰﾀ待ち ID</dt>
+          <dd>処理起動条件。設定しているフラグが解除されたら起動します</dd>
+          <dt>時間指定</dt>
+          <dd>処理起動条件。設定している時間になったら起動します（<code>0000</code> は時間指定なし）</dd>
+          <dt>ｼｽﾃﾑｸｵﾘﾌｧｲｱ</dt>
+          <dd>処理が動く環境</dd>
+          <dt>前提NET / JCL</dt>
+          <dd>前提NET終了で起動（最大8NET設定可能）／ NET内登録JOB（最大15JOB設定可能）</dd>
+          <dt>実行区分</dt>
+          <dd>
+            <code>1</code>→ホスト夜NET ／ <code>2</code>→ホスト昼NET<br/>
+            <code>3</code>→サーバー夜NET ／ <code>4</code>→サーバー昼NET ／ <code>X</code>→スケジュールなし<br/>
+            <code>削除待ち</code>→削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）
+          </dd>
+          <dt>後続NET（直下のみ）</dt>
+          <dd>このNETを前提にもっているNET</dd>
+          <dt>◆ 灰色の行（旧ﾏｽﾀ=(*)）</dt>
+          <dd>灰色の行は旧マスタになります。今は使用されていません。</dd>
+        </dl>
+      </details>
     `;
 
-    $("#btnTraceImpactDown").addEventListener("click", () => { $("#impactMode").value = "down"; applyImpactIfActive(); });
-    $("#btnTraceImpactBoth").addEventListener("click", () => { $("#impactMode").value = "both"; applyImpactIfActive(); });
+    $("#btnTraceImpactDown").addEventListener("click", () => {
+      const sel = $("#impactMode");
+      sel.value = sel.value === "down" ? "off" : "down";
+      syncImpactActionButtons();
+      applyImpactIfActive();
+    });
+    $("#btnTraceImpactBoth").addEventListener("click", () => {
+      const sel = $("#impactMode");
+      sel.value = sel.value === "both" ? "off" : "both";
+      syncImpactActionButtons();
+      applyImpactIfActive();
+    });
+    syncImpactActionButtons();
     $$(".jump-node-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const nid = b.dataset.nid;
@@ -490,7 +589,22 @@
     });
   }
 
+  function syncImpactActionButtons() {
+    const mode = $("#impactMode")?.value || "off";
+    const downBtn = $("#btnTraceImpactDown");
+    const bothBtn = $("#btnTraceImpactBoth");
+    if (downBtn) {
+      downBtn.classList.toggle("btn-primary", mode === "down");
+      downBtn.classList.toggle("btn-outline", mode !== "down");
+    }
+    if (bothBtn) {
+      bothBtn.classList.toggle("btn-primary", mode === "both");
+      bothBtn.classList.toggle("btn-outline", mode !== "both");
+    }
+  }
+
   async function applyImpactIfActive() {
+    syncImpactActionButtons();
     const dir = $("#impactMode").value;
     const focusOn = $("#chkFocusImpact").checked;
     if (dir === "off" || !CURRENT_NODE_ID) {
@@ -508,8 +622,9 @@
     try {
       if (focusOn) {
         const hideRec = $("#expHideRecovery").checked ? "1" : "0";
+        const hideDep = $("#expHideDeprecated")?.checked ? "1" : "0";
         const res = await apiFetch(
-          `/api/graph/focus?node_id=${encodeURIComponent(CURRENT_NODE_ID)}&direction=${dir}&mode=${CURRENT_VIEW.mode}&net_id=${encodeURIComponent(CURRENT_VIEW.netId || "")}&hide_recovery=${hideRec}`
+          `/api/graph/focus?node_id=${encodeURIComponent(CURRENT_NODE_ID)}&direction=${dir}&mode=${CURRENT_VIEW.mode}&net_id=${encodeURIComponent(CURRENT_VIEW.netId || "")}&hide_recovery=${hideRec}&hide_deprecated=${hideDep}`
         );
         IS_FOCUSED_VIEW = true;
         LAST_IMPACT = res.impact;
@@ -778,12 +893,17 @@
         loadTree();
       });
     });
-    $("#btnViewL1").addEventListener("click", showL1);
+    $("#btnViewL1").addEventListener("click", () => showL1());
     $("#btnViewParentNet").addEventListener("click", () => {
       if (CURRENT_PARENT_NET_ID) showL2(CURRENT_PARENT_NET_ID);
     });
     $("#expHideRecovery").addEventListener("change", () => {
       if (CURRENT_VIEW.mode === "l2" && CURRENT_VIEW.netId) showL2(CURRENT_VIEW.netId);
+    });
+    $("#expHideDeprecated")?.addEventListener("change", () => {
+      loadTree();
+      if (CURRENT_VIEW.mode === "l1") showL1();
+      else if (CURRENT_VIEW.netId) showL2(CURRENT_VIEW.netId);
     });
     $("#impactMode").addEventListener("change", applyImpactIfActive);
     $("#chkFocusImpact").addEventListener("change", applyImpactIfActive);

@@ -142,12 +142,36 @@ def _split_net_refs(raw: str) -> list[str]:
     return [tok.strip() for tok in _SPLIT_NET_RE.split(raw.strip()) if tok.strip() and tok.strip() not in _IGNORE_REFS]
 
 
+EXEC_CLASS_DESCRIPTIONS: dict[str, str] = {
+    "1": "ホスト夜NET",
+    "2": "ホスト昼NET",
+    "3": "サーバー夜NET",
+    "4": "サーバー昼NET",
+    "X": "スケジュールなし",
+    "削除まち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
+    "削除待ち": "削除申請済みNET（削除開始日の1ヵ月後にマスタから消去）",
+}
+
+_DEPRECATED_META_KEYS = (
+    "old_master",
+    "pending_delete",
+    "status_category",
+    "status_label",
+    "status_detail",
+    "effective_date",
+    "exec_class",
+    "exec_class_desc",
+    "environment",
+    "data_wait",
+)
+
+
 def parse_aauto_csv(
     networks_csv: str | Path,
     jobs_csv: Optional[str | Path] = None,
     mapping_path: Optional[str | Path] = None,
     encoding: str = "auto",
-    include_old_master: bool = False,
+    include_old_master: bool = True,
 ) -> JobGraph:
     """Parse A-AUTO master CSV export(s) (including single-CSV list format with JCL column) into JobGraph."""
     mapping = load_column_mapping(mapping_path)
@@ -184,76 +208,132 @@ def parse_aauto_csv(
             group_ids[g_name] = gid
         return gid
 
+    # Pre-scan active (non-old_master) net IDs so old_master rows never overwrite active definitions
+    active_net_ids: set[str] = {
+        _get_val(r, net_col, "network_id")
+        for r in net_rows
+        if _get_val(r, net_col, "network_id") and _get_val(r, net_col, "old_master") != "*"
+    }
+
     # Pass 1a: Create GROUP, NET, and (if single-CSV JCL column exists) JCL job chains
     for row in net_rows:
         old_flag = _get_val(row, net_col, "old_master")
-        if not include_old_master and old_flag == "*":
+        is_old = old_flag == "*"
+        if is_old and not include_old_master:
             continue
 
-        net_id = _get_val(row, net_col, "network_id")
-        if not net_id:
+        raw_net_id = _get_val(row, net_col, "network_id")
+        if not raw_net_id:
             continue
-        net_name = _get_val(row, net_col, "network_name") or net_id
+        eff = _get_val(row, net_col, "effective_date")
+        base_name = _get_val(row, net_col, "network_name") or raw_net_id
+
+        if is_old:
+            if raw_net_id in active_net_ids or raw_net_id in graph.nodes:
+                base_old_id = f"{raw_net_id}@OLD_{eff}" if eff else f"{raw_net_id}@OLD"
+                node_id = base_old_id
+                suffix_n = 2
+                while node_id in graph.nodes:
+                    node_id = f"{base_old_id}#{suffix_n}"
+                    suffix_n += 1
+            else:
+                node_id = raw_net_id
+            net_name = base_name if base_name.endswith("[旧]") else f"{base_name} [旧]"
+        else:
+            node_id = raw_net_id
+            net_name = base_name
+
         group_name = _get_val(row, net_col, "group") or "DEFAULT_GROUP"
         gid = ensure_group(group_name)
         exec_class = _get_val(row, net_col, "exec_class")
+        exec_key = exec_class.upper() if exec_class.upper() == "X" else exec_class
+        exec_desc = EXEC_CLASS_DESCRIPTIONS.get(exec_key, "")
         trigger_type = _get_val(row, net_col, "trigger_type")
         if trigger_type == "なし":
             trigger_type = ""
 
-        if net_id not in graph.nodes:
+        if node_id not in graph.nodes:
             meta: dict[str, Any] = {
                 "schedule": _get_val(row, net_col, "schedule"),
                 "trigger_type": trigger_type,
                 "trigger_cond": _get_val(row, net_col, "trigger_cond"),
                 "comment": _get_val(row, net_col, "comment"),
             }
+            if group_name and group_name != "DEFAULT_GROUP":
+                meta["environment"] = group_name
+            if trigger_type:
+                meta["data_wait"] = trigger_type
             if exec_class:
                 meta["exec_class"] = exec_class
-            if eff := _get_val(row, net_col, "effective_date"):
+            if exec_desc:
+                meta["exec_class_desc"] = exec_desc
+            if eff:
                 meta["effective_date"] = eff
-            if exec_class == "削除まち":
+            if is_old:
+                meta["old_master"] = True
+                meta["original_net_id"] = raw_net_id
+                meta["status_category"] = "old_master"
+                meta["status_label"] = "旧マスタ (*)"
+                meta["status_detail"] = (
+                    f"灰色の行は旧マスタになります。今は使用されていません。"
+                    f"（発効日〔登録日 or 変更開始日〕: {eff or '不明'}）"
+                )
+            elif exec_class in {"削除まち", "削除待ち"}:
                 meta["pending_delete"] = True
+                meta["status_category"] = "pending_delete"
+                meta["status_label"] = "削除まち"
+                meta["status_detail"] = (
+                    f"削除申請済みNETです。削除開始日の1ヵ月後にはマスタから情報が消えます。"
+                    f"（発効日〔登録日 or 変更開始日〕: {eff or '不明'}）"
+                )
 
             graph.add_node(
                 JobNode(
-                    id=net_id,
+                    id=node_id,
                     name=net_name,
                     node_type=NodeType.NET,
                     parent_id=gid,
                     metadata=meta,
                 )
             )
+        else:
+            meta = graph.nodes[node_id].metadata
 
         for prec in _split_net_refs(_get_val(row, net_col, "preceding_nets")):
-            net_preceding_pairs.append((net_id, prec))
+            net_preceding_pairs.append((node_id, prec))
         for succ in _split_net_refs(_get_val(row, net_col, "succeeding_nets")):
-            net_succeeding_pairs.append((net_id, succ))
+            net_succeeding_pairs.append((node_id, succ))
 
         # Single-CSV list mode: expand `JCL` column (`JOB001/JOB002/...`) into sequential jobs
         if jobs_csv is None:
             jcl_raw = _get_val(row, net_col, "jcl_list")
             jcls = _split_net_refs(jcl_raw)
+            if jcls:
+                meta["jcl_count"] = len(jcls)
             seen_jcl: dict[str, int] = {}
             prev_full_id: Optional[str] = None
             for jcl_name in jcls:
                 cnt = seen_jcl.get(jcl_name, 0) + 1
                 seen_jcl[jcl_name] = cnt
                 job_id = jcl_name if cnt == 1 else f"{jcl_name}#{cnt}"
-                full_job_id = f"{net_id}/{job_id}"
+                full_job_id = f"{node_id}/{job_id}"
                 ntype = NodeType.CONDITION if jcl_name.upper() == "DUMMY" else NodeType.JOB
+                job_meta: dict[str, Any] = {
+                    "job_id": job_id,
+                    "command": jcl_name,
+                    "from_jcl_list": True,
+                    "comment": _get_val(row, net_col, "comment"),
+                }
+                for dk in _DEPRECATED_META_KEYS:
+                    if dk in meta:
+                        job_meta[dk] = meta[dk]
                 graph.add_node(
                     JobNode(
                         id=full_job_id,
                         name=jcl_name,
                         node_type=ntype,
-                        parent_id=net_id,
-                        metadata={
-                            "job_id": job_id,
-                            "command": jcl_name,
-                            "from_jcl_list": True,
-                            "comment": _get_val(row, net_col, "comment"),
-                        },
+                        parent_id=node_id,
+                        metadata=job_meta,
                     )
                 )
                 if prev_full_id is not None:
@@ -285,21 +365,27 @@ def parse_aauto_csv(
         trigger_type = _get_val(row, job_col, "trigger_type")
         node_type = _infer_job_node_type(job_type_str, recovery_flag, trigger_type)
 
+        job_meta_exp: dict[str, Any] = {
+            "job_id": job_id,
+            "job_type": job_type_str,
+            "command": _get_val(row, job_col, "command"),
+            "host": _get_val(row, job_col, "host"),
+            "trigger_type": trigger_type,
+            "trigger_cond": _get_val(row, job_col, "trigger_cond"),
+            "comment": _get_val(row, job_col, "comment"),
+        }
+        parent_meta = graph.nodes[net_id].metadata
+        for dk in _DEPRECATED_META_KEYS:
+            if dk in parent_meta:
+                job_meta_exp[dk] = parent_meta[dk]
+
         graph.add_node(
             JobNode(
                 id=full_job_id,
                 name=job_name,
                 node_type=node_type,
                 parent_id=net_id,
-                metadata={
-                    "job_id": job_id,
-                    "job_type": job_type_str,
-                    "command": _get_val(row, job_col, "command"),
-                    "host": _get_val(row, job_col, "host"),
-                    "trigger_type": trigger_type,
-                    "trigger_cond": _get_val(row, job_col, "trigger_cond"),
-                    "comment": _get_val(row, job_col, "comment"),
-                },
+                metadata=job_meta_exp,
             )
         )
         for prec in _split_job_refs(_get_val(row, job_col, "preceding_jobs")):

@@ -163,6 +163,13 @@
                 <small>通常業務フローのみ確認したい場合にON</small>
               </div>
             </label>
+            <label class="chk-card">
+              <input type="checkbox" id="chkIncludeOldMaster" checked />
+              <div>
+                <strong>旧マスタ(*)も表示（グレー）</strong>
+                <small>A-AUTOの旧世代・削除済み定義をグレーで図示</small>
+              </div>
+            </label>
           </div>
 
           <div class="row-2">
@@ -215,6 +222,7 @@
             <button class="chip" data-filter="recovery">異常回復</button>
             <button class="chip" data-filter="condition">監視/条件</button>
             <button class="chip" data-filter="external">外部参照</button>
+            <button class="chip" data-filter="deprecated">旧/削除まち</button>
             <button class="chip" data-filter="warn30b">30B超過</button>
           </div>
           <div id="treeContainer" class="tree-container">
@@ -231,6 +239,7 @@
             </div>
             <div class="btn-group">
               <label class="inline-chk"><input type="checkbox" id="expHideRecovery" /> リカバリー非表示</label>
+              <label class="inline-chk"><input type="checkbox" id="expHideDeprecated" /> 旧マスタ非表示</label>
               <select id="impactMode" class="select-sm" title="選択中ジョブの依存影響をハイライト">
                 <option value="off">影響範囲: OFF</option>
                 <option value="up">上流のみ（先行前提）</option>
@@ -259,6 +268,7 @@
               <span class="leg-item"><i class="dot dot-rec"></i>Recovery</span>
               <span class="leg-item"><i class="dot dot-cond"></i>監視/判定</span>
               <span class="leg-item"><i class="dot dot-ext"></i>外部参照</span>
+              <span class="leg-item"><i class="dot dot-old"></i>旧マスタ/削除まち</span>
               <span class="leg-tip">影響範囲: <strong style="color:#1d4ed8;">選択=青</strong> / <strong style="color:#d97706;">上流=橙</strong> / <strong style="color:#dc2626;">下流=赤</strong> / <strong style="color:#7c3aed;">双方向=紫</strong></span>
               <span class="leg-tip">※ どこでもドラッグ移動 / 矢印キー移動 / ホイール拡大縮小 / ダブルクリックで詳細</span>
             </div>
@@ -421,6 +431,21 @@
               <li><strong>環境設定ファイル (<code>ajs2da.conf</code>):</strong><br><code>USERCHECKLEVEL</code>（権限チェック）、<code>AJS-USERNAME</code>（初期ユーザー名）、<code>AJS-SET-SERVERHOST</code> 等を設定後、テンプレートを開き直すと反映されます。</li>
             </ul>
           </div>
+        </div>
+
+        <div class="subcard mt-12">
+          <h3>◆ A-AUTO マスター項目説明（実行区分・旧マスタ色分けガイド）</h3>
+          <table class="kv-table mt-8">
+            <tr><th style="width:150px;">NET名 / 発効日</th><td>登録日 または 変更開始日</td></tr>
+            <tr><th>ﾃﾞｰﾀ待ち ID</th><td>処理起動条件：設定しているフラグが解除されたら起動します</td></tr>
+            <tr><th>時間指定</th><td>処理起動条件：設定している時間になったら起動します（<code>0000</code> は時間指定なし）</td></tr>
+            <tr><th>ｼｽﾃﾑｸｵﾘﾌｧｲｱ</th><td>処理が動く環境</td></tr>
+            <tr><th>前提NET</th><td>処理起動条件：設定しているNETが終了したら起動します（最大8NET設定可能）</td></tr>
+            <tr><th>JCL</th><td>NET内に登録されているジョブ（最大15JOB設定可能）</td></tr>
+            <tr><th>実行区分</th><td><code>1</code>→ホスト夜NET ／ <code>2</code>→ホスト昼NET ／ <code>3</code>→サーバー夜NET ／ <code>4</code>→サーバー昼NET ／ <code>X</code>→スケジュールなし ／ <code>削除待ち</code>→削除申請済みNET（削除開始日の1ヵ月後にはマスタから情報が消えます）</td></tr>
+            <tr><th>後続NET（直下のみ）</th><td>このNETを前提にもっているNET</td></tr>
+            <tr><th>◆ 灰色の行（旧ﾏｽﾀ=(*)）</th><td><strong>灰色の行は旧マスタになります。今は使用されていません。</strong>（NET全体・配下ジョブをグレー色で表示し、探索画面の「旧マスタ非表示」で表示/非表示を切り替えられます）</td></tr>
+          </table>
         </div>
       </div>
     </section>

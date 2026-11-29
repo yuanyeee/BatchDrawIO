@@ -55,7 +55,28 @@ def _format_box_label(name: str, comment: str = "", fallback_paren: str = "") ->
     return f"<b>{safe_name}</b>"
 
 
-def _node_style(node_type: NodeType, header_height: int = 30) -> str:
+def _is_deprecated(meta: Optional[dict]) -> bool:
+    return bool(meta and (meta.get("old_master") or meta.get("pending_delete")))
+
+
+def _node_style(node_type: NodeType, header_height: int = 30, deprecated: bool = False) -> str:
+    if deprecated:
+        if node_type == NodeType.GROUP:
+            return (
+                f"swimlane;startSize={header_height};html=1;whiteSpace=wrap;"
+                "fillColor=#d1d5db;swimlaneFillColor=#f3f4f6;strokeColor=#6b7280;"
+                "fontColor=#374151;dashed=1;fontStyle=1;"
+            )
+        if node_type == NodeType.CONDITION:
+            return (
+                "shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;"
+                "verticalAlign=middle;align=center;fillColor=#e5e7eb;strokeColor=#6b7280;"
+                "fontColor=#4b5563;dashed=1;"
+            )
+        return (
+            "rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;"
+            "fillColor=#e5e7eb;strokeColor=#6b7280;fontColor=#4b5563;dashed=1;"
+        )
     if node_type == NodeType.RECOVERY:
         return (
             "rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;"
@@ -87,11 +108,13 @@ def _node_style(node_type: NodeType, header_height: int = 30) -> str:
     )
 
 
-def _edge_style(edge_type: EdgeType, port_style: str = "") -> str:
+def _edge_style(edge_type: EdgeType, port_style: str = "", deprecated: bool = False) -> str:
     base = (
         "edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;"
         "jettySize=12;html=1;endArrow=classic;"
     ) + port_style
+    if deprecated:
+        return base + "strokeColor=#9ca3af;dashed=1;"
     if edge_type == EdgeType.RECOVERY:
         return base + "strokeColor=#b85450;dashed=1;"
     if edge_type == EdgeType.CONDITIONAL:
@@ -803,7 +826,11 @@ def _build_l1_diagram(
                 n_cell_id = _safe_id("net", net.id)
                 cell_ids[net.id] = n_cell_id
                 abs_rects[net.id] = (gx + nx, gy + ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
-                net_label = _format_box_label(net.name, net.metadata.get("comment", ""))
+                net_dep = _is_deprecated(net.metadata)
+                raw_cmt = str(net.metadata.get("comment") or "").strip()
+                st_lbl = str(net.metadata.get("status_label") or "").strip()
+                disp_cmt = f"[{st_lbl}] {raw_cmt}".strip() if (net_dep and st_lbl) else raw_cmt
+                net_label = _format_box_label(net.name, disp_cmt)
                 _add_vertex(
                     root,
                     n_cell_id,
@@ -812,7 +839,7 @@ def _build_l1_diagram(
                     ny,
                     DRAWIO_NODE_WIDTH,
                     DRAWIO_NODE_HEIGHT,
-                    _node_style(NodeType.NET),
+                    _node_style(NodeType.NET, deprecated=net_dep),
                     parent=g_cell_id,
                     metadata=net.metadata,
                     link=page_links.get(net.id),
@@ -837,7 +864,11 @@ def _build_l1_diagram(
             cell_ids[net.id] = n_cell_id
             abs_y = bottom_y + ny
             abs_rects[net.id] = (nx, abs_y, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
-            net_label = _format_box_label(net.name, net.metadata.get("comment", ""))
+            net_dep = _is_deprecated(net.metadata)
+            raw_cmt = str(net.metadata.get("comment") or "").strip()
+            st_lbl = str(net.metadata.get("status_label") or "").strip()
+            disp_cmt = f"[{st_lbl}] {raw_cmt}".strip() if (net_dep and st_lbl) else raw_cmt
+            net_label = _format_box_label(net.name, disp_cmt)
             _add_vertex(
                 root,
                 n_cell_id,
@@ -846,7 +877,7 @@ def _build_l1_diagram(
                 abs_y,
                 DRAWIO_NODE_WIDTH,
                 DRAWIO_NODE_HEIGHT,
-                _node_style(NodeType.NET),
+                _node_style(NodeType.NET, deprecated=net_dep),
                 parent="1",
                 metadata=net.metadata,
                 link=page_links.get(net.id),
@@ -893,12 +924,15 @@ def _build_l1_diagram(
                 y_corridors,
                 lane_counts,
             )
+            s_node = graph.nodes.get(edge.source_id)
+            t_node = graph.nodes.get(edge.target_id)
+            e_dep = _is_deprecated(s_node.metadata if s_node else None) or _is_deprecated(t_node.metadata if t_node else None)
             _add_edge_cell(
                 root,
                 _safe_id("l1e", f"{idx}_{edge.source_id}_{edge.target_id}"),
                 s_cid,
                 t_cid,
-                _edge_style(EdgeType.CROSS_NET, port_style=port_style),
+                _edge_style(EdgeType.CROSS_NET, port_style=port_style, deprecated=e_dep),
                 label=edge.label,
                 parent="1",
                 waypoints=wps,
@@ -947,9 +981,15 @@ def _build_l2_diagram(
     upstream_neighbors = sorted(incoming_nbrs - outgoing_nbrs)
     downstream_neighbors = sorted(outgoing_nbrs)
 
+    net_dep = _is_deprecated(net.metadata)
     net_comment = (net.metadata.get("comment") or "").strip()
-    fallback_net = net.id if (not net_comment and net.id != net.name) else ""
-    net_title = _format_box_label(net.name, net_comment, fallback_paren=fallback_net)
+    net_status_lbl = str(net.metadata.get("status_label") or "").strip()
+    if net_dep and net_status_lbl:
+        net_disp_cmt = f"[{net_status_lbl}] {net_comment}".strip()
+    else:
+        net_disp_cmt = net_comment
+    fallback_net = net.id if (not net_disp_cmt and net.id != net.name) else ""
+    net_title = _format_box_label(net.name, net_disp_cmt, fallback_paren=fallback_net)
     header_h = 46 if "<br/>" in net_title else 30
 
     pos = compute_node_positions(
@@ -1000,7 +1040,7 @@ def _build_l2_diagram(
         container_y,
         container_w,
         container_h,
-        _node_style(NodeType.GROUP, header_height=header_h),
+        _node_style(NodeType.GROUP, header_height=header_h, deprecated=net_dep),
         parent="1",
         metadata=net.metadata,
         link=parent_link,
@@ -1014,7 +1054,11 @@ def _build_l2_diagram(
         cid = _safe_id("node", node.id)
         cell_ids[node.id] = cid
         abs_rects[node.id] = (container_x + nx, container_y + ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
-        node_label = _format_box_label(node.name, node.metadata.get("comment", ""))
+        n_dep = net_dep or _is_deprecated(node.metadata)
+        n_cmt = str(node.metadata.get("comment") or "").strip()
+        n_st = str(node.metadata.get("status_label") or net_status_lbl).strip()
+        disp_n_cmt = f"[{n_st}] {n_cmt}".strip() if (n_dep and n_st and n_st not in n_cmt) else n_cmt
+        node_label = _format_box_label(node.name, disp_n_cmt)
         node_link = page_links.get(node.id) if (page_links and node.node_type == NodeType.NET) else None
         _add_vertex(
             root,
@@ -1024,7 +1068,7 @@ def _build_l2_diagram(
             ny,
             DRAWIO_NODE_WIDTH,
             DRAWIO_NODE_HEIGHT,
-            _node_style(node.node_type),
+            _node_style(node.node_type, deprecated=n_dep),
             parent=net_cid,
             metadata=node.metadata,
             link=node_link,
@@ -1040,9 +1084,13 @@ def _build_l2_diagram(
         nx = 40
         ny = container_y + header_h + 28 + idx * DRAWIO_Y_GAP
         abs_rects[nid] = (nx, ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+        nbr_dep = _is_deprecated(n_obj.metadata)
+        nbr_cmt = str(n_obj.metadata.get("comment") or "").strip()
+        nbr_st = str(n_obj.metadata.get("status_label") or "").strip()
+        disp_nbr_cmt = f"[{nbr_st}] {nbr_cmt}".strip() if (nbr_dep and nbr_st) else nbr_cmt
         nbr_label = _format_box_label(
             n_obj.name,
-            n_obj.metadata.get("comment", ""),
+            disp_nbr_cmt,
             fallback_paren="External/Other Net",
         )
         target_net = nid if (page_links and nid in page_links) else _resolve_owning_net(graph, nid)
@@ -1055,7 +1103,7 @@ def _build_l2_diagram(
             ny,
             DRAWIO_NODE_WIDTH,
             DRAWIO_NODE_HEIGHT,
-            _node_style(NodeType.EXTERNAL),
+            _node_style(NodeType.EXTERNAL, deprecated=nbr_dep),
             parent="1",
             metadata=n_obj.metadata,
             link=nbr_link,
@@ -1071,9 +1119,13 @@ def _build_l2_diagram(
         cell_ids[nid] = cid
         ny = container_y + header_h + 28 + idx * DRAWIO_Y_GAP
         abs_rects[nid] = (ext_x, ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+        nbr_dep = _is_deprecated(n_obj.metadata)
+        nbr_cmt = str(n_obj.metadata.get("comment") or "").strip()
+        nbr_st = str(n_obj.metadata.get("status_label") or "").strip()
+        disp_nbr_cmt = f"[{nbr_st}] {nbr_cmt}".strip() if (nbr_dep and nbr_st) else nbr_cmt
         nbr_label = _format_box_label(
             n_obj.name,
-            n_obj.metadata.get("comment", ""),
+            disp_nbr_cmt,
             fallback_paren="External/Other Net",
         )
         target_net = nid if (page_links and nid in page_links) else _resolve_owning_net(graph, nid)
@@ -1086,7 +1138,7 @@ def _build_l2_diagram(
             ny,
             DRAWIO_NODE_WIDTH,
             DRAWIO_NODE_HEIGHT,
-            _node_style(NodeType.EXTERNAL),
+            _node_style(NodeType.EXTERNAL, deprecated=nbr_dep),
             parent="1",
             metadata=n_obj.metadata,
             link=nbr_link,
@@ -1108,12 +1160,15 @@ def _build_l2_diagram(
                 y_corridors,
                 lane_counts,
             )
+            s_node = graph.nodes.get(edge.source_id)
+            t_node = graph.nodes.get(edge.target_id)
+            e_dep = net_dep or _is_deprecated(s_node.metadata if s_node else None) or _is_deprecated(t_node.metadata if t_node else None)
             _add_edge_cell(
                 root,
                 _safe_id("edge", f"{idx}_{edge.source_id}_{edge.target_id}"),
                 s_cid,
                 t_cid,
-                _edge_style(edge.edge_type, port_style=port_style),
+                _edge_style(edge.edge_type, port_style=port_style, deprecated=e_dep),
                 label=edge.label,
                 parent="1",
                 waypoints=wps,

@@ -182,6 +182,28 @@ class SvgTopologyViewer {
     this._applyTransform();
   }
 
+  getViewport() {
+    return { scale: this.scale, tx: this.tx, ty: this.ty };
+  }
+
+  setViewport(vp) {
+    if (!vp) return;
+    this.scale = vp.scale;
+    this.tx = vp.tx;
+    this.ty = vp.ty;
+    this._applyTransform();
+  }
+
+  isNodeInViewport(nodeId) {
+    const box = this.nodeBoxes.find((n) => n.id === nodeId);
+    if (!box) return false;
+    const vw = this.svg.clientWidth || 800;
+    const vh = this.svg.clientHeight || 500;
+    const sx = (box.x + box.width / 2) * this.scale + this.tx;
+    const sy = (box.y + box.height / 2) * this.scale + this.ty;
+    return sx >= 20 && sx <= vw - 20 && sy >= 20 && sy <= vh - 36;
+  }
+
   centerOnNode(nodeId) {
     const box = this.nodeBoxes.find((n) => n.id === nodeId);
     if (!box) return;
@@ -255,6 +277,10 @@ class SvgTopologyViewer {
       if (v !== undefined && v !== null) el.setAttribute(k, String(v));
     }
     return el;
+  }
+
+  _isDeprecated(meta) {
+    return Boolean(meta && (meta.old_master || meta.pending_delete));
   }
 
   _trunc(str, maxLen = 22) {
@@ -354,7 +380,7 @@ class SvgTopologyViewer {
     });
   }
 
-  renderL1(data) {
+  renderL1(data, opts = {}) {
     this.rootG.innerHTML = "";
     const containersLayer = this._el("g");
     const edgesLayer = this._el("g");
@@ -390,29 +416,33 @@ class SvgTopologyViewer {
       maxX = Math.max(maxX, n.x + n.width);
       maxY = Math.max(maxY, n.y + n.height);
       const isExt = n.node_type === "external";
-      const strokeColor = isExt ? "#666" : "#9673a6";
+      const isDep = this._isDeprecated(n.metadata);
+      const strokeColor = isDep ? "#6b7280" : (isExt ? "#666" : "#9673a6");
+      const fillColor = isDep ? "#e5e7eb" : (isExt ? "#f5f5f5" : "#e1d5e7");
+      const dashArr = isDep ? "5,3" : (isExt ? "5,4" : null);
       const g = this._el("g", { "data-node-id": n.id, style: "cursor:pointer" });
       g.appendChild(this._el("rect", {
         class: "node-box",
         "data-orig-stroke": strokeColor,
         x: n.x, y: n.y, width: n.width, height: n.height, rx: 6,
-        fill: isExt ? "#f5f5f5" : "#e1d5e7",
+        fill: fillColor,
         stroke: strokeColor,
         "stroke-width": 1.5,
-        "stroke-dasharray": isExt ? "5,4" : null,
+        "stroke-dasharray": dashArr,
       }));
-      const t1 = this._el("text", { x: n.x + n.width / 2, y: n.y + 24, "text-anchor": "middle", "font-size": 12, "font-weight": "700", fill: "#1f2937" });
+      const t1 = this._el("text", { x: n.x + n.width / 2, y: n.y + 24, "text-anchor": "middle", "font-size": 12, "font-weight": "700", fill: isDep ? "#374151" : "#1f2937" });
       t1.textContent = this._trunc(n.name, 20);
       g.appendChild(t1);
-      const t2 = this._el("text", { x: n.x + n.width / 2, y: n.y + 42, "text-anchor": "middle", "font-size": 10.5, fill: "#4b5563" });
+      const t2 = this._el("text", { x: n.x + n.width / 2, y: n.y + 42, "text-anchor": "middle", "font-size": 10.5, fill: isDep ? "#4b5563" : "#4b5563" });
       const cmt = (n.metadata?.comment || "").trim();
+      const statusPrefix = isDep ? (n.metadata?.old_master ? "[旧マスタ] " : "[削除まち] ") : "";
       t2.textContent = isExt
         ? "(External)"
-        : (cmt ? `${this._trunc(cmt, 16)} [${n.child_count || 0}]` : `Jobs: ${n.child_count || 0} (ダブルクリック)`);
+        : (cmt ? `${statusPrefix}${this._trunc(cmt, isDep ? 12 : 16)} [${n.child_count || 0}]` : `${statusPrefix}Jobs: ${n.child_count || 0}`);
       g.appendChild(t2);
-      if (cmt) {
+      if (cmt || isDep) {
         const titleEl = this._el("title");
-        titleEl.textContent = `${n.name} (${cmt})`;
+        titleEl.textContent = [n.name, n.metadata?.status_label, cmt, n.metadata?.status_detail].filter(Boolean).join("\n");
         g.appendChild(titleEl);
       }
 
@@ -442,7 +472,11 @@ class SvgTopologyViewer {
 
     this.contentBounds = { width: maxX + 60, height: maxY + 60 };
     this._renderMinimap();
-    this.fitToView();
+    if (opts && opts.restoreViewport) {
+      this.setViewport(opts.restoreViewport);
+    } else {
+      this.fitToView();
+    }
     this._applyHighlightClasses();
   }
 
@@ -456,25 +490,32 @@ class SvgTopologyViewer {
     this.rootG.appendChild(nodesLayer);
 
     const net = data.net;
+    const netDep = this._isDeprecated(net.metadata);
     let maxX = net.x + net.width, maxY = net.y + net.height;
 
     const cg = this._el("g");
     cg.appendChild(this._el("rect", {
       x: net.x, y: net.y, width: net.width, height: net.height, rx: 6,
-      fill: "#f8fafc", stroke: "#4a6fa5", "stroke-width": 1.5,
+      fill: netDep ? "#f3f4f6" : "#f8fafc",
+      stroke: netDep ? "#6b7280" : "#4a6fa5",
+      "stroke-width": 1.5,
+      "stroke-dasharray": netDep ? "6,3" : null,
     }));
     cg.appendChild(this._el("rect", {
       x: net.x, y: net.y, width: net.width, height: 28, rx: 6,
-      fill: "#dbeafe", stroke: "#4a6fa5", "stroke-width": 1,
+      fill: netDep ? "#d1d5db" : "#dbeafe",
+      stroke: netDep ? "#6b7280" : "#4a6fa5",
+      "stroke-width": 1,
     }));
-    const ct = this._el("text", { x: net.x + 12, y: net.y + 18, "font-weight": "700", "font-size": 12.5, fill: "#1e3a8a" });
+    const ct = this._el("text", { x: net.x + 12, y: net.y + 18, "font-weight": "700", "font-size": 12.5, fill: netDep ? "#374151" : "#1e3a8a" });
     const netComment = (net.metadata?.comment || "").trim();
+    const depBannerPrefix = netDep ? `【${net.metadata?.status_label || "旧マスタ"}】 ` : "";
     if (netComment) {
-      ct.textContent = `${net.name} (${netComment})`;
+      ct.textContent = `${depBannerPrefix}${net.name} (${netComment})`;
     } else if (net.id && net.id !== net.name) {
-      ct.textContent = `${net.name} (${net.id})`;
+      ct.textContent = `${depBannerPrefix}${net.name} (${net.id})`;
     } else {
-      ct.textContent = net.name;
+      ct.textContent = `${depBannerPrefix}${net.name}`;
     }
     cg.appendChild(ct);
     containersLayer.appendChild(cg);
@@ -486,8 +527,10 @@ class SvgTopologyViewer {
       maxX = Math.max(maxX, n.x + n.width);
       maxY = Math.max(maxY, n.y + n.height);
 
+      const nDep = netDep || this._isDeprecated(n.metadata);
       let fill = "#dae8fc", stroke = "#6c8ebf", dash = null;
-      if (n.node_type === "net") { fill = "#e1d5e7"; stroke = "#9673a6"; }
+      if (nDep) { fill = "#e5e7eb"; stroke = "#6b7280"; dash = "5,3"; }
+      else if (n.node_type === "net") { fill = "#e1d5e7"; stroke = "#9673a6"; }
       else if (n.node_type === "recovery") { fill = "#f8cecc"; stroke = "#b85450"; dash = "5,3"; }
       else if (n.node_type === "condition") { fill = "#fff2cc"; stroke = "#d6b656"; }
       else if (n.node_type === "external") { fill = "#f5f5f5"; stroke = "#666666"; dash = "5,4"; }
@@ -501,7 +544,7 @@ class SvgTopologyViewer {
       }));
       const cmt = (n.metadata?.comment || "").trim();
       const host = (n.metadata?.host || "").trim();
-      const t1 = this._el("text", { x: n.x + n.width / 2, y: n.y + 24, "text-anchor": "middle", "font-size": 12, "font-weight": "700", fill: "#1f2937" });
+      const t1 = this._el("text", { x: n.x + n.width / 2, y: n.y + 24, "text-anchor": "middle", "font-size": 12, "font-weight": "700", fill: nDep ? "#374151" : "#1f2937" });
       t1.textContent = this._trunc(n.name, 20);
       g.appendChild(t1);
       const t2 = this._el("text", { x: n.x + n.width / 2, y: n.y + 42, "text-anchor": "middle", "font-size": 10.5, fill: "#4b5563" });
@@ -647,8 +690,10 @@ class SvgTopologyViewer {
     }
 
     const d = this._roundedOrthoPath(pts, 6);
+    const edgeDep = Boolean(e.deprecated || this._isDeprecated(s.metadata) || this._isDeprecated(t.metadata));
     let stroke = "#475569", marker = "url(#arrow-normal)", dash = null, width = "1.6";
-    if (e.edge_type === "recovery") { stroke = "#b85450"; marker = "url(#arrow-recovery)"; dash = "5,3"; }
+    if (edgeDep) { stroke = "#9ca3af"; marker = "url(#arrow-normal)"; dash = "4,3"; width = "1.5"; }
+    else if (e.edge_type === "recovery") { stroke = "#b85450"; marker = "url(#arrow-recovery)"; dash = "5,3"; }
     else if (e.edge_type === "cond") { stroke = "#d97706"; marker = "url(#arrow-cond)"; dash = "4,3"; }
     else if (e.edge_type === "cross_net") { stroke = "#0066cc"; marker = "url(#arrow-cross)"; width = "2"; }
 

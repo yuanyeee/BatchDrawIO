@@ -533,6 +533,65 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             self.assertIn("処理'1' &amp; check", sub_md)
             self.assertIn("link/step(1)", sub_md)
 
+    def test_aauto_old_master_and_pending_delete_representation(self) -> None:
+        csv_body = "\n".join([
+            "旧ﾏｽﾀ=(*),NET名,発効日,ﾈｯﾄﾜｰｸ略称,時間指定,ｼｽﾃﾑｸｵﾘﾌｧｲｱ,前提NET,JCL,実行区分,後続NET",
+            "*,NET01,210902,売上処理旧,0000,GRP1,,OLD_J1/OLD_J2,3,",
+            ",NET01,261104,売上処理現行,0000,GRP1,,CUR_J1/CUR_J2,3,",
+            "*,NET_DEL_OLD,201130,完全旧ネット,0000,GRP1,,DEL_J1,3,",
+            ",NET_PEND,210902,廃止予定ネット,0000,GRP1,NET01,PND_J1,削除まち,",
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            src_csv = tmp_path / "aauto_old.csv"
+            src_csv.write_text(csv_body, encoding="cp932")
+
+            # Default include_old_master=True keeps both old(*) and active/pending rows separately
+            g = parse_aauto_csv(src_csv)
+            self.assertEqual(len(g.get_nets()), 4)
+            self.assertIn("NET01", g.nodes)
+            self.assertIn("NET01@OLD_210902", g.nodes)
+            self.assertIn("NET_DEL_OLD", g.nodes)
+            self.assertIn("NET_PEND", g.nodes)
+
+            old_net = g.nodes["NET01@OLD_210902"]
+            self.assertTrue(old_net.metadata.get("old_master"))
+            self.assertEqual(old_net.metadata.get("status_label"), "旧マスタ (*)")
+            self.assertEqual(old_net.metadata.get("exec_class_desc"), "サーバー夜NET")
+            self.assertEqual(old_net.metadata.get("environment"), "GRP1")
+            self.assertEqual(old_net.metadata.get("jcl_count"), 2)
+            self.assertIn("灰色の行は旧マスタになります。今は使用されていません。", old_net.metadata.get("status_detail", ""))
+            self.assertTrue(g.nodes["NET01@OLD_210902/OLD_J1"].metadata.get("old_master"))
+            self.assertTrue(g.nodes["NET_PEND"].metadata.get("pending_delete"))
+            self.assertIn("削除申請済みNETです", g.nodes["NET_PEND"].metadata.get("status_detail", ""))
+            self.assertTrue(g.nodes["NET_PEND/PND_J1"].metadata.get("pending_delete"))
+            self.assertFalse(g.nodes["NET01"].metadata.get("old_master", False))
+
+            # include_old_master=False excludes (*) rows but keeps active & pending_delete
+            g_excl = parse_aauto_csv(src_csv, include_old_master=False)
+            self.assertEqual({n.id for n in g_excl.get_nets()}, {"NET01", "NET_PEND"})
+
+            # draw.io uses gray/dashed styles for deprecated nets and child jobs
+            d_files = render_drawio(g, tmp_path / "out", split_by="single")
+            self._assert_drawio_no_box_edge_overlap(d_files[0])
+            xml_txt = d_files[0].read_text(encoding="utf-8")
+            self.assertIn("#e5e7eb", xml_txt)
+            self.assertIn("#f3f4f6", xml_txt)
+            self.assertIn("旧マスタ (*)", xml_txt)
+            self.assertIn("削除まち", xml_txt)
+
+            # Mermaid emits :::deprecated and status explanation
+            m_files = render_mermaid(g, tmp_path / "out")
+            self.assertIn(":::deprecated", m_files["l1"].read_text(encoding="utf-8"))
+            old_md = m_files["l2:NET01@OLD_210902"].read_text(encoding="utf-8")
+            self.assertIn(":::deprecated", old_md)
+            self.assertIn("灰色の行は旧マスタになります", old_md)
+
+            # Ledger CSV marks Migration_Status
+            ledger = render_ledger_csv(g, tmp_path / "out" / "ledger.csv").read_text(encoding="utf-8-sig")
+            self.assertIn("旧マスタ(*)", ledger)
+            self.assertIn("削除まち", ledger)
+
 
 if __name__ == "__main__":
     unittest.main()
