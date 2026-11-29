@@ -132,6 +132,11 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         dirs = {e["direction"] for e in imp_both["highlight_edges"]}
         self.assertEqual(dirs, {"up", "down"})
 
+        # Node detail must include neighbor comments on predecessors/successors
+        calc_detail = self._json("GET", f"/api/graph/node?id={calc_q}")
+        self.assertEqual(calc_detail["predecessors"][0]["comment"], "POSデータ取込")
+        self.assertTrue(any(s.get("comment") for s in calc_detail["successors"]))
+
         # Orphan filter in tree
         orphan_tree = self._json("GET", "/api/graph/tree?filter=orphan")
         self.assertEqual(len(orphan_tree["items"]), 1)

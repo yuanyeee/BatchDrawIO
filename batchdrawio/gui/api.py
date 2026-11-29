@@ -639,14 +639,17 @@ def _build_focus_payload(
 
 
 def _node_detail_dict(graph: JobGraph, node: JobNode, orphans: set[str]) -> dict[str, Any]:
-    preds = [
-        {"id": e.source_id, "name": graph.nodes[e.source_id].name if e.source_id in graph.nodes else e.source_id, "type": e.edge_type.value}
-        for e in graph.edges if e.target_id == node.id
-    ]
-    succs = [
-        {"id": e.target_id, "name": graph.nodes[e.target_id].name if e.target_id in graph.nodes else e.target_id, "type": e.edge_type.value}
-        for e in graph.edges if e.source_id == node.id
-    ]
+    def _edge_peer(nid: str, edge_type: EdgeType) -> dict[str, str]:
+        peer = graph.nodes.get(nid)
+        return {
+            "id": nid,
+            "name": peer.name if peer else nid,
+            "comment": str(peer.metadata.get("comment") or "").strip() if peer else "",
+            "type": edge_type.value,
+        }
+
+    preds = [_edge_peer(e.source_id, e.edge_type) for e in graph.edges if e.target_id == node.id]
+    succs = [_edge_peer(e.target_id, e.edge_type) for e in graph.edges if e.source_id == node.id]
     byte_len = len(node.name.encode("cp932", errors="replace"))
     return {
         "id": node.id,

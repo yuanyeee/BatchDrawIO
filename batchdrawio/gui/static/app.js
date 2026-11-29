@@ -412,7 +412,10 @@
 
     const makeLinkList = (items) => {
       if (!items || !items.length) return '<span class="muted">なし</span>';
-      return `<ul class="link-list">${items.map((x) => `<li><button class="btn-link jump-node-btn" data-nid="${escapeHtml(x.id)}">${escapeHtml(x.name)}</button> <span class="muted">(${x.type})</span></li>`).join("")}</ul>`;
+      return `<ul class="link-list">${items.map((x) => {
+        const sub = x.comment ? x.comment : x.type;
+        return `<li><button class="btn-link jump-node-btn" data-nid="${escapeHtml(x.id)}">${escapeHtml(x.name)}</button> <span class="muted" title="${escapeHtml(x.type)}">(${escapeHtml(sub)})</span></li>`;
+      }).join("")}</ul>`;
     };
 
     body.innerHTML = `
