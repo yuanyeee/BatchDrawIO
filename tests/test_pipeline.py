@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 import tempfile
 import time
 import unittest
@@ -12,7 +13,7 @@ from pathlib import Path
 
 from batchdrawio.cli import generate_synthetic_demo, main as cli_main
 from batchdrawio.diff import compare_graphs, write_diff_report
-from batchdrawio.ir import EdgeType, JobGraph, NodeType
+from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, NodeType
 from batchdrawio.parsers import parse_aauto_csv, parse_jp1_ajsprint, parse_jp1_da, parse_jp1_file
 from batchdrawio.renderers import render_drawio, render_jp1_da, render_ledger_csv, render_mermaid
 from batchdrawio.xlsx_utils import read_xlsx_rows, write_xlsx_rows
@@ -135,6 +136,11 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
         graph = parse_jp1_file(SAMPLES_DIR / "jp1_sample.ajs")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            # 0) default split_by is single
+            default_files = render_drawio(graph, tmp_path / "default")
+            self.assertEqual(len(default_files), 1)
+            self.assertEqual(default_files[0].name, "all_in_one.drawio")
+
             # 1) single mode with page links
             single_files = render_drawio(graph, tmp_path / "s", split_by="single", hide_recovery=False)
             self.assertEqual(len(single_files), 1)
@@ -327,6 +333,143 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             with self.assertRaises(ValueError) as ctx:
                 read_xlsx_rows(fake_enc)
             self.assertIn("パスワード保護", str(ctx.exception))
+
+    def _assert_drawio_no_box_edge_overlap(self, xml_path: Path) -> None:
+        root = ET.fromstring(xml_path.read_text(encoding="utf-8"))
+        for diag in root.findall("diagram"):
+            gm_root = diag.find("./mxGraphModel/root")
+            self.assertIsNotNone(gm_root)
+            boxes: dict[str, tuple[int, int, int, int, str]] = {}
+            parents: dict[str, str] = {}
+            styles: dict[str, str] = {}
+            for uo in gm_root.findall("UserObject"):
+                cid = uo.attrib["id"]
+                cell = uo.find("mxCell")
+                geom = cell.find("mxGeometry")
+                parents[cid] = cell.attrib.get("parent", "1")
+                styles[cid] = cell.attrib.get("style", "")
+                boxes[cid] = (
+                    int(float(geom.attrib["x"])),
+                    int(float(geom.attrib["y"])),
+                    int(float(geom.attrib["width"])),
+                    int(float(geom.attrib["height"])),
+                    uo.attrib.get("label", ""),
+                )
+
+            def abs_rect(cid: str) -> tuple[int, int, int, int]:
+                x, y, w, h, _ = boxes[cid]
+                pid = parents.get(cid, "1")
+                if pid != "1" and pid in boxes:
+                    px, py, _, _, _ = boxes[pid]
+                    return (x + px, y + py, w, h)
+                return (x, y, w, h)
+
+            header_rects: list[tuple[int, int, int, int]] = []
+            node_rects: dict[str, tuple[int, int, int, int]] = {}
+            for cid in boxes:
+                ar = abs_rect(cid)
+                st = styles[cid]
+                if st.startswith("swimlane;"):
+                    m_sz = re.search(r"startSize=(\d+)", st)
+                    hs = int(m_sz.group(1)) if m_sz else 30
+                    header_rects.append((ar[0], ar[1], ar[2], hs))
+                else:
+                    node_rects[cid] = ar
+
+            def seg_hits(x1: float, y1: float, x2: float, y2: float, rect: tuple[int, int, int, int], pad: float = 2.0) -> bool:
+                rx, ry, rw, rh = rect
+                left, right, top, bottom = rx - pad, rx + rw + pad, ry - pad, ry + rh + pad
+                if x1 == x2:
+                    if left < x1 < right:
+                        lo, hi = min(y1, y2), max(y1, y2)
+                        return hi > top and lo < bottom
+                    return False
+                if y1 == y2:
+                    if top < y1 < bottom:
+                        lo, hi = min(x1, x2), max(x1, x2)
+                        return hi > left and lo < right
+                    return False
+                return False
+
+            for cell in gm_root.findall("mxCell"):
+                if cell.attrib.get("edge") != "1":
+                    continue
+                src = cell.attrib["source"]
+                tgt = cell.attrib["target"]
+                st = cell.attrib.get("style", "")
+                ex = float(re.search(r"exitX=([0-9.]+)", st).group(1))
+                ey = float(re.search(r"exitY=([0-9.]+)", st).group(1))
+                enx = float(re.search(r"entryX=([0-9.]+)", st).group(1))
+                eny = float(re.search(r"entryY=([0-9.]+)", st).group(1))
+
+                sr = node_rects[src]
+                tr = node_rects[tgt]
+                p0 = (round(sr[0] + sr[2] * ex), round(sr[1] + sr[3] * ey))
+                pn = (round(tr[0] + tr[2] * enx), round(tr[1] + tr[3] * eny))
+                pts = [p0]
+                arr = cell.find("./mxGeometry/Array")
+                if arr is not None:
+                    for mp in arr.findall("mxPoint"):
+                        pts.append((int(float(mp.attrib["x"])), int(float(mp.attrib["y"]))))
+                pts.append(pn)
+
+                obstacles = [r for nid, r in node_rects.items() if nid not in (src, tgt)] + header_rects
+                for i in range(len(pts) - 1):
+                    x1, y1 = pts[i]
+                    x2, y2 = pts[i + 1]
+                    self.assertTrue(x1 == x2 or y1 == y2, f"Non-orthogonal segment in {diag.attrib['name']}: {pts}")
+                    for obs in obstacles:
+                        self.assertFalse(
+                            seg_hits(x1, y1, x2, y2, obs, pad=2.0),
+                            f"Edge {src}->{tgt} in {diag.attrib['name']} overlaps box {obs}: {pts}",
+                        )
+                    if 0 < i < len(pts) - 2:
+                        self.assertFalse(seg_hits(x1, y1, x2, y2, sr, pad=1.0), f"Self-overlap src {src}: {pts}")
+                        self.assertFalse(seg_hits(x1, y1, x2, y2, tr, pad=1.0), f"Self-overlap tgt {tgt}: {pts}")
+
+    def test_drawio_edges_never_overlap_boxes_and_comment_labels(self) -> None:
+        g = JobGraph(source_system="test")
+        g.add_node(JobNode(id="G1", name="G1", node_type=NodeType.GROUP, metadata={"comment": "会計グループ"}))
+        g.add_node(JobNode(id="N0", name="NET0", node_type=NodeType.NET, parent_id="G1", metadata={"comment": "上流ネット"}))
+        g.add_node(JobNode(id="N1", name="NET1", node_type=NodeType.NET, parent_id="G1", metadata={"comment": "受注集計ネット"}))
+        g.add_node(JobNode(id="N2", name="NET2", node_type=NodeType.NET, parent_id="G1", metadata={"comment": "後続ネット"}))
+        g.add_node(JobNode(id="N0/J0", name="PRE_JOB", node_type=NodeType.JOB, parent_id="N0", metadata={"comment": "先行ジョブ"}))
+        g.add_node(JobNode(id="N1/J1", name="JOB_A", node_type=NodeType.JOB, parent_id="N1", metadata={"comment": "データ取込"}))
+        g.add_node(JobNode(id="N1/J2", name="JOB_B", node_type=NodeType.JOB, parent_id="N1", metadata={"comment": "中間チェック"}))
+        g.add_node(JobNode(id="N1/J3", name="JOB_C", node_type=NodeType.JOB, parent_id="N1", metadata={"comment": "帳票確定"}))
+        g.add_node(JobNode(id="N1/J4", name="JOB_D", node_type=NodeType.JOB, parent_id="N1", metadata={"comment": "分岐処理"}))
+        g.add_node(JobNode(id="N2/J5", name="POST_JOB", node_type=NodeType.JOB, parent_id="N2", metadata={"comment": "配信"}))
+
+        g.add_edge(JobEdge(source_id="N0/J0", target_id="N1/J1", edge_type=EdgeType.CROSS_NET))
+        g.add_edge(JobEdge(source_id="N1/J1", target_id="N1/J2"))
+        g.add_edge(JobEdge(source_id="N1/J2", target_id="N1/J3"))
+        # Skip edge + backward edge + vertical branch
+        g.add_edge(JobEdge(source_id="N1/J1", target_id="N1/J3"))
+        g.add_edge(JobEdge(source_id="N1/J3", target_id="N1/J1", edge_type=EdgeType.CONDITIONAL))
+        g.add_edge(JobEdge(source_id="N1/J1", target_id="N1/J4"))
+        g.add_edge(JobEdge(source_id="N1/J4", target_id="N1/J3"))
+        g.add_edge(JobEdge(source_id="N1/J3", target_id="N2/J5", edge_type=EdgeType.CROSS_NET))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            files = render_drawio(g, tmp_path / "synth", split_by="single")
+            self.assertEqual(len(files), 1)
+            xml_text = files[0].read_text(encoding="utf-8")
+            self.assertIn("受注集計ネット", xml_text)
+            self.assertIn("(データ取込)", xml_text)
+            self.assertIn("(受注集計ネット)", xml_text)
+            self.assertIn("&lt;br/&gt;", xml_text)
+            self._assert_drawio_no_box_edge_overlap(files[0])
+
+            # Real built-in samples must also satisfy zero edge/box overlap
+            jp1 = parse_jp1_file(SAMPLES_DIR / "jp1_sample.ajs")
+            jp1_files = render_drawio(jp1, tmp_path / "jp1", split_by="single")
+            self._assert_drawio_no_box_edge_overlap(jp1_files[0])
+            self.assertIn("(POSデータ取込)", jp1_files[0].read_text(encoding="utf-8"))
+
+            aauto = parse_aauto_csv(SAMPLES_DIR / "aauto_networks.csv", SAMPLES_DIR / "aauto_jobs.csv")
+            aauto_files = render_drawio(aauto, tmp_path / "aauto", split_by="single")
+            self._assert_drawio_no_box_edge_overlap(aauto_files[0])
 
 
 if __name__ == "__main__":

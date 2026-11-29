@@ -744,7 +744,7 @@ def handle_api(
 
                     outputs: list[dict[str, str]] = []
                     hide_rec = bool(body.get("hide_recovery", False))
-                    split_by = str(body.get("split_by") or "group")
+                    split_by = str(body.get("split_by") or "single")
                     max_nodes = int(body.get("max_nodes") or 500)
 
                     if body.get("emit_drawio", True):

@@ -3,19 +3,27 @@
 from __future__ import annotations
 
 import hashlib
+import heapq
+import html
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Optional
 
 from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, NodeType
-from batchdrawio.layout import (
-    DEFAULT_NODE_HEIGHT,
-    DEFAULT_NODE_WIDTH,
-    compute_node_positions,
-)
+from batchdrawio.layout import compute_node_positions
 
 _INVALID_FILE_RE = re.compile(r'[\\/:*?"<>|\s]+')
+
+DRAWIO_NODE_WIDTH = 180
+DRAWIO_NODE_HEIGHT = 64
+DRAWIO_X_GAP = 270
+DRAWIO_Y_GAP = 114
+DRAWIO_PADDING_X = 50
+DRAWIO_PADDING_Y = 66
+
+Rect = tuple[int, int, int, int]
+Point = tuple[int, int]
 
 
 def _safe_id(prefix: str, raw: str) -> str:
@@ -28,22 +36,62 @@ def _safe_file_stem(raw: str) -> str:
     return f"{cleaned[:44]}_{digest}"
 
 
-def _node_style(node_type: NodeType) -> str:
+def _format_box_label(name: str, comment: str = "", fallback_paren: str = "") -> str:
+    safe_name = html.escape(name, quote=True)
+    cmt = comment.strip()
+    if cmt:
+        safe_cmt = html.escape(cmt, quote=True)
+        return (
+            f"<b>{safe_name}</b><br/>"
+            f'<font style="font-size:10px;color:#444444;">({safe_cmt})</font>'
+        )
+    fb = fallback_paren.strip()
+    if fb:
+        safe_fb = html.escape(fb, quote=True)
+        return (
+            f"<b>{safe_name}</b><br/>"
+            f'<font style="font-size:10px;color:#666666;">({safe_fb})</font>'
+        )
+    return f"<b>{safe_name}</b>"
+
+
+def _node_style(node_type: NodeType, header_height: int = 30) -> str:
     if node_type == NodeType.RECOVERY:
-        return "rounded=1;whiteSpace=wrap;html=1;fillColor=#f8cecc;strokeColor=#b85450;dashed=1;"
+        return (
+            "rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;"
+            "fillColor=#f8cecc;strokeColor=#b85450;dashed=1;"
+        )
     if node_type == NodeType.CONDITION:
-        return "shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;fillColor=#fff2cc;strokeColor=#d6b656;"
+        return (
+            "shape=hexagon;perimeter=hexagonPerimeter2;whiteSpace=wrap;html=1;"
+            "verticalAlign=middle;align=center;fillColor=#fff2cc;strokeColor=#d6b656;"
+        )
     if node_type == NodeType.EXTERNAL:
-        return "rounded=1;whiteSpace=wrap;html=1;fillColor=#f5f5f5;strokeColor=#666666;dashed=1;"
+        return (
+            "rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;"
+            "fillColor=#f5f5f5;strokeColor=#666666;dashed=1;"
+        )
     if node_type == NodeType.NET:
-        return "rounded=1;whiteSpace=wrap;html=1;fillColor=#e1d5e7;strokeColor=#9673a6;fontStyle=1;"
+        return (
+            "rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;"
+            "fillColor=#e1d5e7;strokeColor=#9673a6;"
+        )
     if node_type == NodeType.GROUP:
-        return "swimlane;startSize=28;fillColor=#f0f4f8;strokeColor=#4a6fa5;fontStyle=1;"
-    return "rounded=1;whiteSpace=wrap;html=1;fillColor=#dae8fc;strokeColor=#6c8ebf;"
+        return (
+            f"swimlane;startSize={header_height};html=1;whiteSpace=wrap;"
+            "fillColor=#f0f4f8;strokeColor=#4a6fa5;fontStyle=1;"
+        )
+    return (
+        "rounded=1;whiteSpace=wrap;html=1;verticalAlign=middle;align=center;"
+        "fillColor=#dae8fc;strokeColor=#6c8ebf;"
+    )
 
 
-def _edge_style(edge_type: EdgeType) -> str:
-    base = "edgeStyle=orthogonalEdgeStyle;rounded=1;jettySize=auto;html=1;endArrow=classic;"
+def _edge_style(edge_type: EdgeType, port_style: str = "") -> str:
+    base = (
+        "edgeStyle=orthogonalEdgeStyle;rounded=1;orthogonalLoop=1;"
+        "jettySize=12;html=1;endArrow=classic;"
+    ) + port_style
     if edge_type == EdgeType.RECOVERY:
         return base + "strokeColor=#b85450;dashed=1;"
     if edge_type == EdgeType.CONDITIONAL:
@@ -99,7 +147,6 @@ def _add_vertex(
     if metadata:
         for k, v in metadata.items():
             if v not in (None, ""):
-                # Keep XML attribute names simple alphanumeric
                 safe_key = re.sub(r"[^a-zA-Z0-9_]", "_", str(k))
                 if safe_key and safe_key not in {"id", "label", "link"}:
                     attrs[safe_key] = str(v)
@@ -125,6 +172,7 @@ def _add_edge_cell(
     style: str,
     label: str = "",
     parent: str = "1",
+    waypoints: Optional[list[Point]] = None,
 ) -> None:
     cell = ET.SubElement(
         root,
@@ -139,7 +187,11 @@ def _add_edge_cell(
             "target": target_cell_id,
         },
     )
-    ET.SubElement(cell, "mxGeometry", {"relative": "1", "as": "geometry"})
+    geom = ET.SubElement(cell, "mxGeometry", {"relative": "1", "as": "geometry"})
+    if waypoints:
+        arr = ET.SubElement(geom, "Array", {"as": "points"})
+        for wx, wy in waypoints:
+            ET.SubElement(arr, "mxPoint", {"x": str(wx), "y": str(wy)})
 
 
 def _resolve_owning_net(graph: JobGraph, node_id: str) -> Optional[str]:
@@ -153,6 +205,486 @@ def _resolve_owning_net(graph: JobGraph, node_id: str) -> Optional[str]:
             return None
         cur = graph.nodes.get(cur.parent_id)
     return None
+
+
+def _seg_hits_rect(x1: int, y1: int, x2: int, y2: int, rect: Rect, pad: int = 6) -> bool:
+    """Return True if axis-aligned segment intersects padded rect interior/boundary."""
+    rx, ry, rw, rh = rect
+    left = rx - pad
+    right = rx + rw + pad
+    top = ry - pad
+    bottom = ry + rh + pad
+    if x1 == x2:
+        if left < x1 < right:
+            lo, hi = (y1, y2) if y1 <= y2 else (y2, y1)
+            return hi > top and lo < bottom
+        return False
+    if y1 == y2:
+        if top < y1 < bottom:
+            lo, hi = (x1, x2) if x1 <= x2 else (x2, x1)
+            return hi > left and lo < right
+        return False
+    # Fallback bounding-box check for non-axis-aligned segment (should never occur)
+    min_x, max_x = min(x1, x2), max(x1, x2)
+    min_y, max_y = min(y1, y2), max(y1, y2)
+    return max_x > left and min_x < right and max_y > top and min_y < bottom
+
+
+def _seg_clear(x1: int, y1: int, x2: int, y2: int, obstacles: list[Rect], pad: int = 6) -> bool:
+    for r in obstacles:
+        if _seg_hits_rect(x1, y1, x2, y2, r, pad=pad):
+            return False
+    return True
+
+
+def _port_coords(rect: Rect, side: str) -> tuple[Point, float, float, int, int]:
+    rx, ry, rw, rh = rect
+    if side == "right":
+        return (rx + rw, ry + rh // 2), 1.0, 0.5, 1, 0
+    if side == "left":
+        return (rx, ry + rh // 2), 0.0, 0.5, -1, 0
+    if side == "top":
+        return (rx + rw // 2, ry), 0.5, 0.0, 0, -1
+    # "bottom"
+    return (rx + rw // 2, ry + rh), 0.5, 1.0, 0, 1
+
+
+def _simplify_orthogonal(p_exit: Point, mid_pts: list[Point], p_entry: Point) -> list[Point]:
+    raw = [p_exit, *mid_pts, p_entry]
+    dedup: list[Point] = []
+    for pt in raw:
+        if not dedup or dedup[-1] != pt:
+            dedup.append(pt)
+    if len(dedup) <= 2:
+        return []
+    cleaned: list[Point] = [dedup[0]]
+    for i in range(1, len(dedup) - 1):
+        ax, ay = cleaned[-1]
+        bx, by = dedup[i]
+        cx, cy = dedup[i + 1]
+        if (ax == bx == cx) or (ay == by == cy):
+            continue
+        cleaned.append((bx, by))
+    cleaned.append(dedup[-1])
+    return cleaned[1:-1]
+
+
+def _path_is_clear(
+    p_exit: Point,
+    wps: list[Point],
+    p_entry: Point,
+    exit_dir: Point,
+    entry_dir: Point,
+    src_rect: Rect,
+    tgt_rect: Rect,
+    obstacles: list[Rect],
+    pad: int = 6,
+) -> bool:
+    pts = [p_exit, *wps, p_entry]
+    if len(pts) < 2:
+        return False
+
+    # Check outward exit direction from source box
+    dx0 = pts[1][0] - pts[0][0]
+    dy0 = pts[1][1] - pts[0][1]
+    if exit_dir[0] != 0:
+        if dy0 != 0 or dx0 * exit_dir[0] < 6:
+            return False
+    else:
+        if dx0 != 0 or dy0 * exit_dir[1] < 6:
+            return False
+
+    # Check inward entry direction into target box (reversed vector must point outward from tgt)
+    dxn = pts[-2][0] - pts[-1][0]
+    dyn = pts[-2][1] - pts[-1][1]
+    if entry_dir[0] != 0:
+        if dyn != 0 or dxn * entry_dir[0] < 6:
+            return False
+    else:
+        if dxn != 0 or dyn * entry_dir[1] < 6:
+            return False
+
+    n_segs = len(pts) - 1
+    for i in range(n_segs):
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
+        if x1 != x2 and y1 != y2:
+            return False
+        if not _seg_clear(x1, y1, x2, y2, obstacles, pad=pad):
+            return False
+        if 0 < i < n_segs - 1:
+            if _seg_hits_rect(x1, y1, x2, y2, src_rect, pad=4) or _seg_hits_rect(x1, y1, x2, y2, tgt_rect, pad=4):
+                return False
+    return True
+
+
+def _build_corridors(all_rects: list[Rect]) -> tuple[list[int], list[int]]:
+    if not all_rects:
+        return [0], [0]
+
+    min_x = min(r[0] for r in all_rects)
+    max_x = max(r[0] + r[2] for r in all_rects)
+    min_y = min(r[1] for r in all_rects)
+    max_y = max(r[1] + r[3] for r in all_rects)
+
+    def _axis_corridors(intervals: list[tuple[int, int]], lo_bound: int, hi_bound: int) -> list[int]:
+        pts: set[int] = {lo_bound - 32, lo_bound - 18, hi_bound + 18, hi_bound + 32}
+        # Merged interval midpoints
+        sorted_iv = sorted(intervals)
+        merged: list[tuple[int, int]] = []
+        for s, e in sorted_iv:
+            if not merged or s > merged[-1][1] + 12:
+                merged.append((s, e))
+            else:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        for i in range(len(merged) - 1):
+            pts.add((merged[i][1] + merged[i + 1][0]) // 2)
+
+        # Pairwise consecutive gaps (helps with staggered columns across groups)
+        starts = sorted({s for s, _ in sorted_iv})
+        ends = sorted({e for _, e in sorted_iv})
+        for e in ends:
+            pts.add(e + 22)
+        for s in starts:
+            pts.add(s - 22)
+        return sorted(pts)
+
+    xs = _axis_corridors([(r[0], r[0] + r[2]) for r in all_rects], min_x, max_x)
+    ys = _axis_corridors([(r[1], r[1] + r[3]) for r in all_rects], min_y, max_y)
+    return xs, ys
+
+
+def _cap_axis_coords(coords: list[int], focus: list[int], limit: int = 38) -> list[int]:
+    if len(coords) <= limit:
+        return coords
+    # Always keep outer 2 bounds on each end + focus coords + nearest corridors to focus bounds
+    kept: set[int] = set(coords[:2]) | set(coords[-2:]) | set(focus)
+    f_min, f_max = min(focus), max(focus)
+    f_mid = (f_min + f_max) // 2
+    by_dist = sorted(
+        coords,
+        key=lambda c: (0 if f_min <= c <= f_max else 1, abs(c - f_mid)),
+    )
+    for c in by_dist:
+        if len(kept) >= limit:
+            break
+        kept.add(c)
+    return sorted(kept)
+
+
+def _dijkstra_orthogonal(
+    src_rect: Rect,
+    tgt_rect: Rect,
+    obstacles: list[Rect],
+    x_corridors: list[int],
+    y_corridors: list[int],
+) -> Optional[tuple[str, list[Point]]]:
+    stub = 22
+    sx, sy, sw, sh = src_rect
+    tx, ty, tw, th = tgt_rect
+
+    src_candidates: list[tuple[Point, float, float, Point, Point]] = []
+    for side in ("right", "bottom", "top", "left"):
+        p_ex, ex, ey, dx, dy = _port_coords(src_rect, side)
+        p_st = (p_ex[0] + dx * stub, p_ex[1] + dy * stub)
+        if _seg_clear(p_ex[0], p_ex[1], p_st[0], p_st[1], obstacles, pad=6):
+            src_candidates.append((p_ex, ex, ey, (dx, dy), p_st))
+
+    tgt_candidates: list[tuple[Point, float, float, Point, Point]] = []
+    for side in ("left", "top", "bottom", "right"):
+        p_en, enx, eny, dx, dy = _port_coords(tgt_rect, side)
+        p_st = (p_en[0] + dx * stub, p_en[1] + dy * stub)
+        if _seg_clear(p_st[0], p_st[1], p_en[0], p_en[1], obstacles, pad=6):
+            tgt_candidates.append((p_en, enx, eny, (dx, dy), p_st))
+
+    if not src_candidates or not tgt_candidates:
+        return None
+
+    focus_x = [c[4][0] for c in src_candidates] + [c[4][0] for c in tgt_candidates] + [sx + sw // 2, tx + tw // 2]
+    focus_y = [c[4][1] for c in src_candidates] + [c[4][1] for c in tgt_candidates] + [sy + sh // 2, ty + th // 2]
+
+    xs = _cap_axis_coords(sorted(set(x_corridors) | set(focus_x)), focus_x, limit=38)
+    ys = _cap_axis_coords(sorted(set(y_corridors) | set(focus_y)), focus_y, limit=38)
+    x_idx = {v: i for i, v in enumerate(xs)}
+    y_idx = {v: i for i, v in enumerate(ys)}
+    nx_len, ny_len = len(xs), len(ys)
+
+    all_block = obstacles + [src_rect, tgt_rect]
+    # Filter obstacles to bounding area of grid
+    gx_min, gx_max = xs[0], xs[-1]
+    gy_min, gy_max = ys[0], ys[-1]
+    local_obs = [
+        r for r in all_block
+        if r[0] + r[2] + 8 >= gx_min and r[0] - 8 <= gx_max and r[1] + r[3] + 8 >= gy_min and r[1] - 8 <= gy_max
+    ]
+
+    def _grid_seg_ok(x1: int, y1: int, x2: int, y2: int) -> bool:
+        for r in local_obs:
+            pad = 4 if (r == src_rect or r == tgt_rect) else 6
+            if _seg_hits_rect(x1, y1, x2, y2, r, pad=pad):
+                return False
+        return True
+
+    for s_ex, ex_f, ey_f, s_dir, s_st in src_candidates:
+        for t_en, enx_f, eny_f, t_dir, t_st in tgt_candidates:
+            start_ix, start_iy = x_idx[s_st[0]], y_idx[s_st[1]]
+            goal_ix, goal_iy = x_idx[t_st[0]], y_idx[t_st[1]]
+
+            # (cost, ix, iy, dir_idx) dir_idx: 0=horiz, 1=vert
+            pq: list[tuple[int, int, int, int]] = []
+            init_dir = 0 if s_dir[0] != 0 else 1
+            best: dict[tuple[int, int, int], int] = {}
+            parent: dict[tuple[int, int, int], Optional[tuple[int, int, int]]] = {}
+
+            for d0 in (init_dir, 1 - init_dir):
+                st_key = (start_ix, start_iy, d0)
+                init_cost = 0 if d0 == init_dir else 10000
+                best[st_key] = init_cost
+                parent[st_key] = None
+                heapq.heappush(pq, (init_cost, start_ix, start_iy, d0))
+
+            goal_state: Optional[tuple[int, int, int]] = None
+            while pq:
+                cost, ix, iy, d = heapq.heappop(pq)
+                state = (ix, iy, d)
+                if cost > best.get(state, 10**12):
+                    continue
+                if ix == goal_ix and iy == goal_iy:
+                    goal_state = state
+                    break
+
+                cx, cy = xs[ix], ys[iy]
+                # 4 orthogonal neighbors
+                neighbors = []
+                if ix > 0:
+                    neighbors.append((ix - 1, iy, 0, abs(cx - xs[ix - 1])))
+                if ix + 1 < nx_len:
+                    neighbors.append((ix + 1, iy, 0, abs(xs[ix + 1] - cx)))
+                if iy > 0:
+                    neighbors.append((ix, iy - 1, 1, abs(cy - ys[iy - 1])))
+                if iy + 1 < ny_len:
+                    neighbors.append((ix, iy + 1, 1, abs(ys[iy + 1] - cy)))
+
+                for nix, niy, nd, dist in neighbors:
+                    nx, ny = xs[nix], ys[niy]
+                    if not _grid_seg_ok(cx, cy, nx, ny):
+                        continue
+                    turn_penalty = 0 if nd == d else 10000
+                    nc = cost + dist + turn_penalty
+                    nstate = (nix, niy, nd)
+                    if nc < best.get(nstate, 10**12):
+                        best[nstate] = nc
+                        parent[nstate] = state
+                        heapq.heappush(pq, (nc, nix, niy, nd))
+
+            if goal_state is None:
+                continue
+
+            # Reconstruct stub path
+            path_pts: list[Point] = []
+            cur_st: Optional[tuple[int, int, int]] = goal_state
+            while cur_st is not None:
+                path_pts.append((xs[cur_st[0]], ys[cur_st[1]]))
+                cur_st = parent[cur_st]
+            path_pts.reverse()
+
+            wps = _simplify_orthogonal(s_ex, path_pts, t_en)
+            if _path_is_clear(s_ex, wps, t_en, s_dir, t_dir, src_rect, tgt_rect, obstacles, pad=6):
+                port_style = f"exitX={ex_f};exitY={ey_f};exitDx=0;exitDy=0;entryX={enx_f};entryY={eny_f};entryDx=0;entryDy=0;"
+                return port_style, wps
+
+    return None
+
+
+def _route_orthogonal_edge(
+    src_id: str,
+    tgt_id: str,
+    abs_rects: dict[str, Rect],
+    header_obstacles: list[Rect],
+    x_corridors: list[int],
+    y_corridors: list[int],
+    lane_counts: dict[tuple[str, int], int],
+) -> tuple[str, list[Point]]:
+    src_rect = abs_rects[src_id]
+    tgt_rect = abs_rects[tgt_id]
+    obstacles = [r for nid, r in abs_rects.items() if nid not in (src_id, tgt_id)] + header_obstacles
+
+    sx, sy, sw, sh = src_rect
+    tx, ty, tw, th = tgt_rect
+    src_cx, src_cy = sx + sw // 2, sy + sh // 2
+    tgt_cx, tgt_cy = tx + tw // 2, ty + th // 2
+
+    def _try_candidate(
+        s_side: str,
+        t_side: str,
+        raw_wps: list[Point],
+        lane_key: Optional[tuple[str, int]] = None,
+    ) -> Optional[tuple[str, list[Point]]]:
+        p_exit, ex, ey, s_dir_x, s_dir_y = _port_coords(src_rect, s_side)
+        p_entry, enx, eny, t_dir_x, t_dir_y = _port_coords(tgt_rect, t_side)
+        wps = _simplify_orthogonal(p_exit, raw_wps, p_entry)
+        if _path_is_clear(
+            p_exit,
+            wps,
+            p_entry,
+            (s_dir_x, s_dir_y),
+            (t_dir_x, t_dir_y),
+            src_rect,
+            tgt_rect,
+            obstacles,
+            pad=6,
+        ):
+            if lane_key is not None:
+                lane_counts[lane_key] = lane_counts.get(lane_key, 0) + 1
+            port_style = (
+                f"exitX={ex};exitY={ey};exitDx=0;exitDy=0;"
+                f"entryX={enx};entryY={eny};entryDx=0;entryDy=0;"
+            )
+            return port_style, wps
+        return None
+
+    def _lane_offsets(axis: str, base_val: int) -> tuple[list[int], tuple[str, int]]:
+        key = (axis, round(base_val / 16))
+        used = lane_counts.get(key, 0)
+        shift_cycle = [0, 8, -8, 16, -16]
+        idx = used % len(shift_cycle)
+        ordered = shift_cycle[idx:] + shift_cycle[:idx]
+        return [base_val + off for off in ordered], key
+
+    # 1. Standard left-to-right flow
+    if sx + sw + 16 <= tx:
+        p_exit, *_ = _port_coords(src_rect, "right")
+        p_entry, *_ = _port_coords(tgt_rect, "left")
+        sy_m, ty_m = p_exit[1], p_entry[1]
+        if sy_m == ty_m:
+            res = _try_candidate("right", "left", [])
+            if res is not None:
+                return res
+
+        mid_x = (p_exit[0] + p_entry[0]) // 2
+        x_cands = [mid_x] + [
+            xc for xc in x_corridors if p_exit[0] + 10 <= xc <= p_entry[0] - 10
+        ] + [p_exit[0] + 24, p_entry[0] - 24]
+        x_cands_sorted = sorted(dict.fromkeys(x_cands), key=lambda x: abs(x - mid_x))
+        for bx_base in x_cands_sorted[:6]:
+            bx_vals, lkey = _lane_offsets("x", bx_base)
+            for bx in bx_vals:
+                if p_exit[0] + 8 <= bx <= p_entry[0] - 8:
+                    res = _try_candidate("right", "left", [(bx, sy_m), (bx, ty_m)], lkey)
+                    if res is not None:
+                        return res
+
+        # 4-point corridor detour around middle obstacles
+        x1_cands = [p_exit[0] + 22, p_exit[0] + 34, p_exit[0] + 14] + [
+            xc for xc in x_corridors if p_exit[0] + 10 <= xc <= p_exit[0] + 120
+        ]
+        x2_cands = [p_entry[0] - 22, p_entry[0] - 34, p_entry[0] - 14] + [
+            xc for xc in x_corridors if p_entry[0] - 120 <= xc <= p_entry[0] - 10
+        ]
+        mid_y = (sy_m + ty_m) // 2
+        y_sorted = sorted(y_corridors, key=lambda y: abs(y - mid_y))
+        for ry_base in y_sorted[:14]:
+            ry_vals, lkey = _lane_offsets("y", ry_base)
+            for ry in ry_vals:
+                for x1 in x1_cands[:3]:
+                    for x2 in x2_cands[:3]:
+                        if x1 < x2:
+                            res = _try_candidate(
+                                "right",
+                                "left",
+                                [(x1, sy_m), (x1, ry), (x2, ry), (x2, ty_m)],
+                                lkey,
+                            )
+                            if res is not None:
+                                return res
+
+    # 2. Same-column vertical flow (downward or upward)
+    x_overlap = min(sx + sw, tx + tw) - max(sx, tx)
+    if x_overlap > -20:
+        if sy + sh + 16 <= ty:
+            res = _try_candidate("bottom", "top", [])
+            if res is not None and src_cx == tgt_cx:
+                return res
+            mid_y = (sy + sh + ty) // 2
+            y_cands = [mid_y] + [yc for yc in y_corridors if sy + sh + 10 <= yc <= ty - 10]
+            for by_base in sorted(dict.fromkeys(y_cands), key=lambda y: abs(y - mid_y))[:6]:
+                by_vals, lkey = _lane_offsets("y", by_base)
+                for by in by_vals:
+                    res = _try_candidate("bottom", "top", [(src_cx, by), (tgt_cx, by)], lkey)
+                    if res is not None:
+                        return res
+
+        if ty + th + 16 <= sy:
+            res = _try_candidate("top", "bottom", [])
+            if res is not None and src_cx == tgt_cx:
+                return res
+            mid_y = (ty + th + sy) // 2
+            y_cands = [mid_y] + [yc for yc in y_corridors if ty + th + 10 <= yc <= sy - 10]
+            for by_base in sorted(dict.fromkeys(y_cands), key=lambda y: abs(y - mid_y))[:6]:
+                by_vals, lkey = _lane_offsets("y", by_base)
+                for by in by_vals:
+                    res = _try_candidate("top", "bottom", [(src_cx, by), (tgt_cx, by)], lkey)
+                    if res is not None:
+                        return res
+
+        # Sideways C-detour to the right or left
+        right_edge = max(sx + sw, tx + tw)
+        left_edge = min(sx, tx)
+        x_right = sorted([xc for xc in x_corridors if xc >= right_edge + 14] + [right_edge + 24])
+        for rx_base in x_right[:5]:
+            rx_vals, lkey = _lane_offsets("x", rx_base)
+            for rx in rx_vals:
+                res = _try_candidate("right", "right", [(rx, src_cy), (rx, tgt_cy)], lkey)
+                if res is not None:
+                    return res
+        x_left = sorted([xc for xc in x_corridors if xc <= left_edge - 14] + [left_edge - 24], reverse=True)
+        for lx_base in x_left[:5]:
+            lx_vals, lkey = _lane_offsets("x", lx_base)
+            for lx in lx_vals:
+                res = _try_candidate("left", "left", [(lx, src_cy), (lx, tgt_cy)], lkey)
+                if res is not None:
+                    return res
+
+    # 3. Right-to-left / backward or diagonal cases
+    if tx + tw <= sx + 16 or True:
+        mid_y = (src_cy + tgt_cy) // 2
+        y_sorted = sorted(y_corridors, key=lambda y: abs(y - mid_y))
+
+        # Top-top or bottom-bottom loop
+        for ry_base in y_sorted[:12]:
+            ry_vals, lkey = _lane_offsets("y", ry_base)
+            for ry in ry_vals:
+                if ry <= min(sy, ty) - 12:
+                    res = _try_candidate("top", "top", [(src_cx, ry), (tgt_cx, ry)], lkey)
+                    if res is not None:
+                        return res
+                if ry >= max(sy + sh, ty + th) + 12:
+                    res = _try_candidate("bottom", "bottom", [(src_cx, ry), (tgt_cx, ry)], lkey)
+                    if res is not None:
+                        return res
+
+        # 4-point right-exit -> corridor -> left-entry
+        for ry_base in y_sorted[:12]:
+            ry_vals, lkey = _lane_offsets("y", ry_base)
+            for ry in ry_vals:
+                for off_x in (22, 34):
+                    x1 = sx + sw + off_x
+                    x2 = tx - off_x
+                    res = _try_candidate(
+                        "right",
+                        "left",
+                        [(x1, src_cy), (x1, ry), (x2, ry), (x2, tgt_cy)],
+                        lkey,
+                    )
+                    if res is not None:
+                        return res
+
+    # 4. Guaranteed orthogonal grid shortest-path fallback
+    dijk = _dijkstra_orthogonal(src_rect, tgt_rect, obstacles, x_corridors, y_corridors)
+    if dijk is not None:
+        return dijk
+
+    return "", []
 
 
 def _build_l1_diagram(
@@ -173,6 +705,8 @@ def _build_l1_diagram(
         nets_by_group.setdefault(gid, []).append(net)
 
     cell_ids: dict[str, str] = {}
+    abs_rects: dict[str, Rect] = {}
+    header_obstacles: list[Rect] = []
 
     # Aggregate L1 edges between NET/EXTERNAL nodes
     l1_edges: list[JobEdge] = []
@@ -184,106 +718,174 @@ def _build_l1_diagram(
             key = (s_net, t_net, e.label)
             if key not in seen_l1:
                 seen_l1.add(key)
-                l1_edges.append(JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label))
+                l1_edges.append(
+                    JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label)
+                )
 
-    # Lay out groups in a clean 2-column grid (or 3 columns for large landscapes)
-    cols = 3 if len(groups) >= 6 else 2
-    cur_col_y = [40] * cols
-    col_x_start = [40 + c * 460 for c in range(cols)]
-
-    group_idx = 0
+    # Precompute each non-empty group layout & dimensions to guarantee zero group overlap
+    group_specs: list[tuple[JobNode, list[JobNode], dict[str, Point], int, int, int]] = []
     for grp in groups:
         grp_nets = nets_by_group.get(grp.id, [])
         if not grp_nets:
             continue
-        col = group_idx % cols
-        group_idx += 1
-        gx = col_x_start[col]
-        gy = cur_col_y[col]
+        grp_cmt = (grp.metadata.get("comment") or "").strip()
+        header_h = 46 if grp_cmt else 30
+        sub_pos = compute_node_positions(
+            grp_nets,
+            l1_edges,
+            prefer_native_coords=False,
+            x_gap=DRAWIO_X_GAP,
+            y_gap=DRAWIO_Y_GAP,
+            padding_x=DRAWIO_PADDING_X,
+            padding_y=header_h + 26,
+        )
+        max_rx = max((x + DRAWIO_NODE_WIDTH for x, _ in sub_pos.values()), default=260)
+        max_ry = max((y + DRAWIO_NODE_HEIGHT for _, y in sub_pos.values()), default=130)
+        gw = max(380, max_rx + 50)
+        gh = max(160, max_ry + 40)
+        group_specs.append((grp, grp_nets, sub_pos, gw, gh, header_h))
 
-        sub_pos = compute_node_positions(grp_nets, l1_edges, prefer_native_coords=False)
-        max_rx = max((x + DEFAULT_NODE_WIDTH for x, _ in sub_pos.values()), default=240) + 30
-        max_ry = max((y + DEFAULT_NODE_HEIGHT for _, y in sub_pos.values()), default=120) + 30
-        gw = max(380, max_rx)
-        gh = max(140, max_ry)
+    cols = 3 if len(group_specs) >= 6 else 2
+    col_buckets: list[list[tuple[JobNode, list[JobNode], dict[str, Point], int, int, int]]] = [
+        [] for _ in range(cols)
+    ]
+    for idx, spec in enumerate(group_specs):
+        col_buckets[idx % cols].append(spec)
 
-        g_cell_id = _safe_id("grp", grp.id)
-        _add_vertex(root, g_cell_id, grp.name, gx, gy, gw, gh, _node_style(NodeType.GROUP), parent="1", metadata=grp.metadata)
+    col_max_w = [
+        max((spec[3] for spec in bucket), default=380) for bucket in col_buckets
+    ]
+    col_x_start: list[int] = []
+    cur_x = 40
+    for c in range(cols):
+        col_x_start.append(cur_x)
+        cur_x += col_max_w[c] + 100
 
-        for net in grp_nets:
-            nx, ny = sub_pos[net.id]
-            n_cell_id = _safe_id("net", net.id)
-            cell_ids[net.id] = n_cell_id
+    cur_col_y = [40] * cols
+    for c, bucket in enumerate(col_buckets):
+        gx = col_x_start[c]
+        for grp, grp_nets, sub_pos, gw, gh, header_h in bucket:
+            gy = cur_col_y[c]
+            g_cell_id = _safe_id("grp", grp.id)
+            grp_label = _format_box_label(grp.name, grp.metadata.get("comment", ""))
             _add_vertex(
                 root,
-                n_cell_id,
-                net.name,
-                nx,
-                ny,
-                DEFAULT_NODE_WIDTH,
-                DEFAULT_NODE_HEIGHT,
-                _node_style(NodeType.NET),
-                parent=g_cell_id,
-                metadata=net.metadata,
-                link=page_links.get(net.id),
+                g_cell_id,
+                grp_label,
+                gx,
+                gy,
+                gw,
+                gh,
+                _node_style(NodeType.GROUP, header_height=header_h),
+                parent="1",
+                metadata=grp.metadata,
             )
-        cur_col_y[col] = gy + gh + 40
+            header_obstacles.append((gx, gy, gw, header_h))
+
+            for net in grp_nets:
+                nx, ny = sub_pos[net.id]
+                n_cell_id = _safe_id("net", net.id)
+                cell_ids[net.id] = n_cell_id
+                abs_rects[net.id] = (gx + nx, gy + ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+                net_label = _format_box_label(net.name, net.metadata.get("comment", ""))
+                _add_vertex(
+                    root,
+                    n_cell_id,
+                    net_label,
+                    nx,
+                    ny,
+                    DRAWIO_NODE_WIDTH,
+                    DRAWIO_NODE_HEIGHT,
+                    _node_style(NodeType.NET),
+                    parent=g_cell_id,
+                    metadata=net.metadata,
+                    link=page_links.get(net.id),
+                )
+            cur_col_y[c] = gy + gh + 70
 
     bottom_y = max(cur_col_y) if cur_col_y else 40
-    # Ungrouped nets
     ungrouped = nets_by_group.get(None, [])
     if ungrouped:
-        pos = compute_node_positions(ungrouped, l1_edges, prefer_native_coords=False)
+        pos = compute_node_positions(
+            ungrouped,
+            l1_edges,
+            prefer_native_coords=False,
+            x_gap=DRAWIO_X_GAP,
+            y_gap=DRAWIO_Y_GAP,
+            padding_x=DRAWIO_PADDING_X,
+            padding_y=DRAWIO_PADDING_Y,
+        )
         for net in ungrouped:
             nx, ny = pos[net.id]
             n_cell_id = _safe_id("net", net.id)
             cell_ids[net.id] = n_cell_id
+            abs_y = bottom_y + ny
+            abs_rects[net.id] = (nx, abs_y, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+            net_label = _format_box_label(net.name, net.metadata.get("comment", ""))
             _add_vertex(
                 root,
                 n_cell_id,
-                net.name,
+                net_label,
                 nx,
-                bottom_y + ny,
-                DEFAULT_NODE_WIDTH,
-                DEFAULT_NODE_HEIGHT,
+                abs_y,
+                DRAWIO_NODE_WIDTH,
+                DRAWIO_NODE_HEIGHT,
                 _node_style(NodeType.NET),
                 parent="1",
                 metadata=net.metadata,
                 link=page_links.get(net.id),
             )
-        bottom_y += max((y for _, y in pos.values()), default=100) + 120
+        bottom_y += max((y for _, y in pos.values()), default=100) + DRAWIO_Y_GAP + 40
 
-    # External nodes
     for idx, ext in enumerate(externals):
-        ex = 40 + (idx % 5) * 200
-        ey = bottom_y + (idx // 5) * 90
+        ex = 40 + (idx % 5) * DRAWIO_X_GAP
+        ey = bottom_y + (idx // 5) * DRAWIO_Y_GAP
         e_cell_id = _safe_id("ext", ext.id)
         cell_ids[ext.id] = e_cell_id
+        abs_rects[ext.id] = (ex, ey, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+        ext_label = _format_box_label(
+            ext.name,
+            ext.metadata.get("comment", ""),
+            fallback_paren="External",
+        )
         _add_vertex(
             root,
             e_cell_id,
-            f"{ext.name}\n(External)",
+            ext_label,
             ex,
             ey,
-            DEFAULT_NODE_WIDTH,
-            DEFAULT_NODE_HEIGHT,
+            DRAWIO_NODE_WIDTH,
+            DRAWIO_NODE_HEIGHT,
             _node_style(NodeType.EXTERNAL),
             parent="1",
             metadata=ext.metadata,
         )
 
+    x_corridors, y_corridors = _build_corridors(list(abs_rects.values()) + header_obstacles)
+    lane_counts: dict[tuple[str, int], int] = {}
+
     for idx, edge in enumerate(l1_edges):
         s_cid = cell_ids.get(edge.source_id)
         t_cid = cell_ids.get(edge.target_id)
-        if s_cid and t_cid:
+        if s_cid and t_cid and edge.source_id in abs_rects and edge.target_id in abs_rects:
+            port_style, wps = _route_orthogonal_edge(
+                edge.source_id,
+                edge.target_id,
+                abs_rects,
+                header_obstacles,
+                x_corridors,
+                y_corridors,
+                lane_counts,
+            )
             _add_edge_cell(
                 root,
                 _safe_id("l1e", f"{idx}_{edge.source_id}_{edge.target_id}"),
                 s_cid,
                 t_cid,
-                _edge_style(EdgeType.CROSS_NET),
+                _edge_style(EdgeType.CROSS_NET, port_style=port_style),
                 label=edge.label,
                 parent="1",
+                waypoints=wps,
             )
 
     return diagram
@@ -304,7 +906,8 @@ def _build_l2_diagram(
 
     local_ids = {n.id for n in descendants}
     relevant_edges: list[JobEdge] = []
-    neighbor_ids: set[str] = set()
+    incoming_nbrs: set[str] = set()
+    outgoing_nbrs: set[str] = set()
     for edge in graph.edges:
         if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
             continue
@@ -318,86 +921,154 @@ def _build_l2_diagram(
                     continue
             relevant_edges.append(edge)
             if edge.source_id not in local_ids:
-                neighbor_ids.add(edge.source_id)
+                incoming_nbrs.add(edge.source_id)
             if edge.target_id not in local_ids:
-                neighbor_ids.add(edge.target_id)
+                outgoing_nbrs.add(edge.target_id)
 
-    pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=True)
-    container_w = max((x + DEFAULT_NODE_WIDTH for x, _ in pos.values()), default=360) + 50
-    container_h = max((y + DEFAULT_NODE_HEIGHT for _, y in pos.values()), default=160) + 50
+    upstream_neighbors = sorted(incoming_nbrs - outgoing_nbrs)
+    downstream_neighbors = sorted(outgoing_nbrs)
+
+    net_comment = (net.metadata.get("comment") or "").strip()
+    fallback_net = net.id if (not net_comment and net.id != net.name) else ""
+    net_title = _format_box_label(net.name, net_comment, fallback_paren=fallback_net)
+    header_h = 46 if "<br/>" in net_title else 30
+
+    pos = compute_node_positions(
+        descendants,
+        relevant_edges,
+        prefer_native_coords=True,
+        scale_x=1.6,
+        scale_y=1.3,
+        x_gap=DRAWIO_X_GAP,
+        y_gap=DRAWIO_Y_GAP,
+        padding_x=DRAWIO_PADDING_X,
+        padding_y=header_h + 28,
+    )
+    max_rx = max((x + DRAWIO_NODE_WIDTH for x, _ in pos.values()), default=360)
+    max_ry = max((y + DRAWIO_NODE_HEIGHT for _, y in pos.values()), default=160)
+    container_w = max(440, max_rx + 60)
+    container_h = max(240, max_ry + 50)
+    container_x = 40 + DRAWIO_NODE_WIDTH + 90 if upstream_neighbors else 40
+    container_y = 40
 
     net_cid = _safe_id("cnet", net.id)
-    net_comment = (net.metadata.get("comment") or "").strip()
-    if net_comment:
-        net_title = f"{net.name} ({net_comment})"
-    elif net.id != net.name:
-        net_title = f"{net.name} ({net.id})"
-    else:
-        net_title = net.name
     _add_vertex(
         root,
         net_cid,
         net_title,
-        40,
-        40,
-        max(420, container_w),
-        max(220, container_h),
-        _node_style(NodeType.GROUP),
+        container_x,
+        container_y,
+        container_w,
+        container_h,
+        _node_style(NodeType.GROUP, header_height=header_h),
         parent="1",
         metadata=net.metadata,
     )
 
     cell_ids: dict[str, str] = {}
+    abs_rects: dict[str, Rect] = {}
+    header_obstacles: list[Rect] = [(container_x, container_y, container_w, header_h)]
+
     for node in descendants:
         nx, ny = pos[node.id]
         cid = _safe_id("node", node.id)
         cell_ids[node.id] = cid
+        abs_rects[node.id] = (container_x + nx, container_y + ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+        node_label = _format_box_label(node.name, node.metadata.get("comment", ""))
         _add_vertex(
             root,
             cid,
-            node.name,
+            node_label,
             nx,
             ny,
-            DEFAULT_NODE_WIDTH,
-            DEFAULT_NODE_HEIGHT,
+            DRAWIO_NODE_WIDTH,
+            DRAWIO_NODE_HEIGHT,
             _node_style(node.node_type),
             parent=net_cid,
             metadata=node.metadata,
         )
 
-    # External / cross-net neighbors placed to the right of the swimlane
-    ext_x = 40 + max(420, container_w) + 60
-    for idx, nid in enumerate(sorted(neighbor_ids)):
+    # Upstream-only cross-net neighbors placed to the left of the swimlane
+    for idx, nid in enumerate(upstream_neighbors):
         n_obj = graph.nodes.get(nid)
         if not n_obj:
             continue
         cid = _safe_id("nbr", nid)
         cell_ids[nid] = cid
+        nx = 40
+        ny = container_y + header_h + 28 + idx * DRAWIO_Y_GAP
+        abs_rects[nid] = (nx, ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+        nbr_label = _format_box_label(
+            n_obj.name,
+            n_obj.metadata.get("comment", ""),
+            fallback_paren="External/Other Net",
+        )
         _add_vertex(
             root,
             cid,
-            f"{n_obj.name}\n(External/Other Net)",
-            ext_x,
-            40 + idx * 90,
-            DEFAULT_NODE_WIDTH,
-            DEFAULT_NODE_HEIGHT,
+            nbr_label,
+            nx,
+            ny,
+            DRAWIO_NODE_WIDTH,
+            DRAWIO_NODE_HEIGHT,
             _node_style(NodeType.EXTERNAL),
             parent="1",
             metadata=n_obj.metadata,
         )
 
+    # Downstream / bidirectional cross-net neighbors placed to the right of the swimlane
+    ext_x = container_x + container_w + 90
+    for idx, nid in enumerate(downstream_neighbors):
+        n_obj = graph.nodes.get(nid)
+        if not n_obj:
+            continue
+        cid = _safe_id("nbr", nid)
+        cell_ids[nid] = cid
+        ny = container_y + header_h + 28 + idx * DRAWIO_Y_GAP
+        abs_rects[nid] = (ext_x, ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+        nbr_label = _format_box_label(
+            n_obj.name,
+            n_obj.metadata.get("comment", ""),
+            fallback_paren="External/Other Net",
+        )
+        _add_vertex(
+            root,
+            cid,
+            nbr_label,
+            ext_x,
+            ny,
+            DRAWIO_NODE_WIDTH,
+            DRAWIO_NODE_HEIGHT,
+            _node_style(NodeType.EXTERNAL),
+            parent="1",
+            metadata=n_obj.metadata,
+        )
+
+    x_corridors, y_corridors = _build_corridors(list(abs_rects.values()) + header_obstacles)
+    lane_counts: dict[tuple[str, int], int] = {}
+
     for idx, edge in enumerate(relevant_edges):
         s_cid = cell_ids.get(edge.source_id)
         t_cid = cell_ids.get(edge.target_id)
-        if s_cid and t_cid:
+        if s_cid and t_cid and edge.source_id in abs_rects and edge.target_id in abs_rects:
+            port_style, wps = _route_orthogonal_edge(
+                edge.source_id,
+                edge.target_id,
+                abs_rects,
+                header_obstacles,
+                x_corridors,
+                y_corridors,
+                lane_counts,
+            )
             _add_edge_cell(
                 root,
                 _safe_id("edge", f"{idx}_{edge.source_id}_{edge.target_id}"),
                 s_cid,
                 t_cid,
-                _edge_style(edge.edge_type),
+                _edge_style(edge.edge_type, port_style=port_style),
                 label=edge.label,
                 parent="1",
+                waypoints=wps,
             )
 
     return diagram
@@ -419,7 +1090,7 @@ def _write_mxfile(diagrams: list[ET.Element], path: Path) -> None:
 def render_drawio(
     graph: JobGraph,
     out_dir: str | Path,
-    split_by: str = "group",
+    split_by: str = "single",
     hide_recovery: bool = False,
 ) -> list[Path]:
     """Render JobGraph to .drawio XML file(s) using single/group/net splitting."""
@@ -456,7 +1127,7 @@ def render_drawio(
         written.insert(0, l1_path)
         return written
 
-    # Default: split_by == "group" (recommended for 1,000+ jobs)
+    # split_by == "group" (recommended for 1,000+ jobs)
     nets_by_group: dict[str, list[JobNode]] = {}
     for net in nets:
         gid = graph.get_ancestor_group_id(net.id) or "UNGROUPED"

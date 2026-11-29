@@ -21,6 +21,10 @@ def compute_node_positions(
     prefer_native_coords: bool = True,
     scale_x: float = 1.2,
     scale_y: float = 1.2,
+    x_gap: int = DEFAULT_X_GAP,
+    y_gap: int = DEFAULT_Y_GAP,
+    padding_x: int = PADDING_X,
+    padding_y: int = PADDING_Y,
 ) -> dict[str, tuple[int, int]]:
     """Compute (x, y) top-left coordinates for a set of sibling nodes.
 
@@ -42,39 +46,58 @@ def compute_node_positions(
     if prefer_native_coords:
         with_coords = [n for n in node_list if n.grid_x is not None and n.grid_y is not None]
         if len(with_coords) == len(node_list) or len(with_coords) >= max(1, len(node_list) // 2):
-            return _layout_from_native_coords(node_list, scale_x=scale_x, scale_y=scale_y)
+            return _layout_from_native_coords(
+                node_list,
+                scale_x=scale_x,
+                scale_y=scale_y,
+                x_gap=x_gap,
+                y_gap=y_gap,
+                padding_x=padding_x,
+                padding_y=padding_y,
+            )
 
-    return _layout_topological(node_list, relevant_edges)
+    return _layout_topological(
+        node_list,
+        relevant_edges,
+        x_gap=x_gap,
+        y_gap=y_gap,
+        padding_x=padding_x,
+        padding_y=padding_y,
+    )
 
 
 def _layout_from_native_coords(
     node_list: list[JobNode],
     scale_x: float,
     scale_y: float,
+    x_gap: int = DEFAULT_X_GAP,
+    y_gap: int = DEFAULT_Y_GAP,
+    padding_x: int = PADDING_X,
+    padding_y: int = PADDING_Y,
 ) -> dict[str, tuple[int, int]]:
     with_coords = [n for n in node_list if n.grid_x is not None and n.grid_y is not None]
     min_x = min(int(n.grid_x) for n in with_coords)  # type: ignore[arg-type]
     min_y = min(int(n.grid_y) for n in with_coords)  # type: ignore[arg-type]
 
     positions: dict[str, tuple[int, int]] = {}
-    max_y = PADDING_Y
+    max_y = padding_y
     for n in with_coords:
-        px = PADDING_X + round((int(n.grid_x) - min_x) * scale_x)  # type: ignore[arg-type]
-        py = PADDING_Y + round((int(n.grid_y) - min_y) * scale_y)  # type: ignore[arg-type]
+        px = padding_x + round((int(n.grid_x) - min_x) * scale_x)  # type: ignore[arg-type]
+        py = padding_y + round((int(n.grid_y) - min_y) * scale_y)  # type: ignore[arg-type]
         positions[n.id] = (px, py)
         if py > max_y:
             max_y = py
 
     # Place any nodes lacking native coordinates in a neat row below
     missing = [n for n in node_list if n.id not in positions]
-    cur_x = PADDING_X
-    cur_y = max_y + DEFAULT_Y_GAP + 20
+    cur_x = padding_x
+    cur_y = max_y + y_gap + 20
     for idx, n in enumerate(sorted(missing, key=lambda item: item.name)):
         if idx > 0 and idx % 5 == 0:
-            cur_x = PADDING_X
-            cur_y += DEFAULT_Y_GAP
+            cur_x = padding_x
+            cur_y += y_gap
         positions[n.id] = (cur_x, cur_y)
-        cur_x += DEFAULT_X_GAP
+        cur_x += x_gap
 
     return positions
 
@@ -82,6 +105,10 @@ def _layout_from_native_coords(
 def _layout_topological(
     node_list: list[JobNode],
     edges: list[JobEdge],
+    x_gap: int = DEFAULT_X_GAP,
+    y_gap: int = DEFAULT_Y_GAP,
+    padding_x: int = PADDING_X,
+    padding_y: int = PADDING_Y,
 ) -> dict[str, tuple[int, int]]:
     node_ids = [n.id for n in sorted(node_list, key=lambda x: x.name)]
     adj: dict[str, list[str]] = defaultdict(list)
@@ -142,7 +169,7 @@ def _layout_topological(
     # Wrap extremely tall columns (e.g. many isolated nodes in L1 or L2) into sub-columns
     # only if layer 0 alone has > 18 unconnected items.
     positions: dict[str, tuple[int, int]] = {}
-    x_offset = PADDING_X
+    x_offset = padding_x
     for l_idx in sorted(layers.keys()):
         col_nodes = layers[l_idx]
         if l_idx == 0 and len(col_nodes) > 18 and len(layers) == 1:
@@ -151,11 +178,11 @@ def _layout_topological(
             for i, nid in enumerate(col_nodes):
                 c = i % cols
                 r = i // cols
-                positions[nid] = (PADDING_X + c * DEFAULT_X_GAP, PADDING_Y + r * DEFAULT_Y_GAP)
+                positions[nid] = (padding_x + c * x_gap, padding_y + r * y_gap)
             return positions
 
         for r, nid in enumerate(col_nodes):
-            positions[nid] = (x_offset, PADDING_Y + r * DEFAULT_Y_GAP)
-        x_offset += DEFAULT_X_GAP
+            positions[nid] = (x_offset, padding_y + r * y_gap)
+        x_offset += x_gap
 
     return positions
