@@ -37,6 +37,7 @@ if ($Mode -eq "embed") {
     Copy-Item -Recurse -Force (Join-Path $RepoRoot "docs") (Join-Path $PkgDir "docs")
     Copy-Item -Force (Join-Path $RepoRoot "start_gui.bat") $PkgDir
     Copy-Item -Force (Join-Path $RepoRoot "README.md") $PkgDir
+    Copy-Item -Force (Join-Path $RepoRoot "LICENSE") $PkgDir
 
     # Clean __pycache__
     Get-ChildItem -Path $PkgDir -Recurse -Directory -Filter "__pycache__" | Remove-Item -Recurse -Force
