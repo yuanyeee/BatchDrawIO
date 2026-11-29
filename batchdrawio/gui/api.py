@@ -1,0 +1,1049 @@
+"""Local REST API handlers for BatchDrawIO GUI (zero external dependencies)."""
+
+from __future__ import annotations
+
+import base64
+import csv
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import uuid
+from collections import deque
+from pathlib import Path
+from typing import Any, Optional
+from urllib.parse import quote
+
+from batchdrawio import __version__
+from batchdrawio.diff import compare_graphs, load_id_map, write_diff_report
+from batchdrawio.encoding_utils import read_text_safe
+from batchdrawio.gui.state import GuiState
+from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, LEAF_NODE_TYPES, NodeType
+from batchdrawio.layout import (
+    DEFAULT_NODE_HEIGHT,
+    DEFAULT_NODE_WIDTH,
+    compute_node_positions,
+)
+from batchdrawio.parsers import parse_aauto_csv, parse_jp1_da, parse_jp1_file
+from batchdrawio.renderers import render_drawio, render_jp1_da, render_ledger_csv, render_mermaid
+from batchdrawio.renderers.jp1_da_exporter import build_da_rows
+from batchdrawio.renderers.mermaid import _escape_label, _format_edge, _format_node_decl, safe_mermaid_id
+from batchdrawio.xlsx_utils import list_xlsx_sheets
+
+
+def _json_resp(status: int, payload: Any) -> tuple[int, str, bytes, dict[str, str]]:
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    return status, "application/json; charset=utf-8", data, {}
+
+
+def _has_tkinter() -> bool:
+    try:
+        import tkinter  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_owning_net(graph: JobGraph, node_id: str) -> Optional[str]:
+    cur = graph.nodes.get(node_id)
+    visited: set[str] = set()
+    while cur is not None and cur.id not in visited:
+        visited.add(cur.id)
+        if cur.node_type in {NodeType.NET, NodeType.EXTERNAL}:
+            return cur.id
+        if cur.parent_id is None:
+            return None
+        cur = graph.nodes.get(cur.parent_id)
+    return None
+
+
+def _resolve_root_net(graph: JobGraph, node_id: str) -> Optional[str]:
+    cur = graph.nodes.get(node_id)
+    visited: set[str] = set()
+    top_net: Optional[str] = None
+    while cur is not None and cur.id not in visited:
+        visited.add(cur.id)
+        if cur.node_type == NodeType.EXTERNAL:
+            return cur.id
+        if cur.node_type == NodeType.NET:
+            top_net = cur.id
+        if cur.parent_id is None:
+            break
+        cur = graph.nodes.get(cur.parent_id)
+    return top_net
+
+
+def _parse_source(
+    source: str,
+    input_path: str,
+    jobs_path: Optional[str] = None,
+    sheet_name: Optional[str] = None,
+    mapping_path: Optional[str] = None,
+    encoding: str = "auto",
+) -> JobGraph:
+    if source == "jp1":
+        return parse_jp1_file(input_path, encoding=encoding)
+    if source == "jp1-da":
+        return parse_jp1_da(input_path, sheet_name=sheet_name or None, mapping_path=mapping_path or None, encoding=encoding)
+    if source == "aauto":
+        return parse_aauto_csv(
+            networks_csv=input_path,
+            jobs_csv=jobs_path or None,
+            mapping_path=mapping_path or None,
+            encoding=encoding,
+        )
+    if source == "ir":
+        return JobGraph.from_json(read_text_safe(input_path, encoding="utf-8"))
+    raise ValueError(f"未対応の入力種別です: {source}")
+
+
+def _load_sample_graph(sample_name: str, state: GuiState) -> tuple[JobGraph, str, dict[str, str]]:
+    from batchdrawio.cli import generate_synthetic_demo
+
+    s_dir = state.samples_dir
+    if sample_name == "jp1":
+        p = s_dir / "jp1_sample.ajs"
+        return parse_jp1_file(p), "サンプル: JP1 ajsprint (jp1_sample.ajs)", {"source": "jp1", "input": str(p)}
+    if sample_name == "jp1-da":
+        p = s_dir / "jp1_da_sample.xlsx"
+        return parse_jp1_da(p), "サンプル: JP1-DA Excel (jp1_da_sample.xlsx)", {"source": "jp1-da", "input": str(p)}
+    if sample_name == "aauto":
+        pn = s_dir / "aauto_networks.csv"
+        pj = s_dir / "aauto_jobs.csv"
+        return parse_aauto_csv(pn, pj), "サンプル: A-AUTO CSV (販売管理・経理会計)", {
+            "source": "aauto",
+            "input": str(pn),
+            "jobs": str(pj),
+        }
+    if sample_name == "demo-1200":
+        demo_dir = state.uploads_dir / "demo_1200"
+        net_csv = demo_dir / "demo_networks.csv"
+        job_csv = demo_dir / "demo_jobs.csv"
+        if not net_csv.exists() or not job_csv.exists():
+            net_csv, job_csv, _ = generate_synthetic_demo(demo_dir, nets=40, jobs_per_net=30)
+        return parse_aauto_csv(net_csv, job_csv), "大規模デモ: A-AUTO 1,200ジョブ (40 Nets × 30 Jobs)", {
+            "source": "aauto",
+            "input": str(net_csv),
+            "jobs": str(job_csv),
+        }
+    raise ValueError(f"不明なサンプル名です: {sample_name}")
+
+
+def _build_l1_payload(graph: JobGraph) -> dict[str, Any]:
+    groups = sorted(graph.get_groups(), key=lambda n: n.name)
+    nets = sorted(graph.get_root_nets(), key=lambda n: n.name)
+    externals = sorted(
+        [n for n in graph.nodes.values() if n.node_type == NodeType.EXTERNAL],
+        key=lambda n: n.name,
+    )
+
+    nets_by_group: dict[Optional[str], list[JobNode]] = {}
+    for net in nets:
+        gid = graph.get_ancestor_group_id(net.id)
+        nets_by_group.setdefault(gid, []).append(net)
+
+    l1_edges: list[dict[str, str]] = []
+    raw_l1_edges: list[JobEdge] = []
+    seen_l1: set[tuple[str, str, str]] = set()
+    for e in graph.edges:
+        s_net = _resolve_root_net(graph, e.source_id)
+        t_net = _resolve_root_net(graph, e.target_id)
+        if s_net and t_net and s_net != t_net:
+            key = (s_net, t_net, e.label)
+            if key not in seen_l1:
+                seen_l1.add(key)
+                edge_obj = JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label)
+                raw_l1_edges.append(edge_obj)
+                l1_edges.append({
+                    "source_id": s_net,
+                    "target_id": t_net,
+                    "edge_type": EdgeType.CROSS_NET.value,
+                    "label": e.label,
+                })
+
+    group_boxes: list[dict[str, Any]] = []
+    net_boxes: list[dict[str, Any]] = []
+
+    cols = 3 if len(groups) >= 6 else 2
+    cur_col_y = [40] * cols
+    col_x_start = [40 + c * 460 for c in range(cols)]
+    group_idx = 0
+
+    for grp in groups:
+        grp_nets = nets_by_group.get(grp.id, [])
+        if not grp_nets:
+            continue
+        col = group_idx % cols
+        group_idx += 1
+        gx = col_x_start[col]
+        gy = cur_col_y[col]
+
+        sub_pos = compute_node_positions(grp_nets, raw_l1_edges, prefer_native_coords=False)
+        max_rx = max((x + DEFAULT_NODE_WIDTH for x, _ in sub_pos.values()), default=240) + 30
+        max_ry = max((y + DEFAULT_NODE_HEIGHT for _, y in sub_pos.values()), default=120) + 30
+        gw = max(380, max_rx)
+        gh = max(140, max_ry)
+
+        group_boxes.append({
+            "id": grp.id,
+            "name": grp.name,
+            "x": gx,
+            "y": gy,
+            "width": gw,
+            "height": gh,
+        })
+
+        for net in grp_nets:
+            nx, ny = sub_pos[net.id]
+            net_boxes.append({
+                "id": net.id,
+                "name": net.name,
+                "node_type": NodeType.NET.value,
+                "group_id": grp.id,
+                "x": gx + nx,
+                "y": gy + ny,
+                "width": DEFAULT_NODE_WIDTH,
+                "height": DEFAULT_NODE_HEIGHT,
+                "child_count": len(graph.get_net_descendants(net.id)),
+                "metadata": net.metadata,
+            })
+        cur_col_y[col] = gy + gh + 40
+
+    bottom_y = max(cur_col_y) if cur_col_y else 40
+    ungrouped = nets_by_group.get(None, [])
+    if ungrouped:
+        pos = compute_node_positions(ungrouped, raw_l1_edges, prefer_native_coords=False)
+        for net in ungrouped:
+            nx, ny = pos[net.id]
+            net_boxes.append({
+                "id": net.id,
+                "name": net.name,
+                "node_type": NodeType.NET.value,
+                "group_id": None,
+                "x": nx,
+                "y": bottom_y + ny,
+                "width": DEFAULT_NODE_WIDTH,
+                "height": DEFAULT_NODE_HEIGHT,
+                "child_count": len(graph.get_net_descendants(net.id)),
+                "metadata": net.metadata,
+            })
+        bottom_y += max((y for _, y in pos.values()), default=100) + 120
+
+    ext_boxes: list[dict[str, Any]] = []
+    for idx, ext in enumerate(externals):
+        ex = 40 + (idx % 5) * 200
+        ey = bottom_y + (idx // 5) * 90
+        ext_boxes.append({
+            "id": ext.id,
+            "name": ext.name,
+            "node_type": NodeType.EXTERNAL.value,
+            "x": ex,
+            "y": ey,
+            "width": DEFAULT_NODE_WIDTH,
+            "height": DEFAULT_NODE_HEIGHT,
+            "metadata": ext.metadata,
+        })
+
+    return {
+        "groups": group_boxes,
+        "nets": net_boxes,
+        "externals": ext_boxes,
+        "edges": l1_edges,
+    }
+
+
+def _build_l2_payload(graph: JobGraph, net_id: str, hide_recovery: bool) -> dict[str, Any]:
+    net = graph.nodes.get(net_id)
+    if net is None or net.node_type != NodeType.NET:
+        raise KeyError(f"ジョブネット/ネットワークが見つかりません: {net_id}")
+
+    descendants = graph.get_children(net.id)
+    if hide_recovery:
+        descendants = [n for n in descendants if n.node_type != NodeType.RECOVERY]
+
+    local_ids = {n.id for n in descendants}
+    relevant_edges: list[JobEdge] = []
+    neighbor_ids: set[str] = set()
+    for edge in graph.edges:
+        if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
+            continue
+        if edge.source_id in local_ids or edge.target_id in local_ids:
+            if hide_recovery:
+                s_node = graph.nodes.get(edge.source_id)
+                t_node = graph.nodes.get(edge.target_id)
+                if (s_node and s_node.node_type == NodeType.RECOVERY) or (
+                    t_node and t_node.node_type == NodeType.RECOVERY
+                ):
+                    continue
+            relevant_edges.append(edge)
+            if edge.source_id not in local_ids:
+                neighbor_ids.add(edge.source_id)
+            if edge.target_id not in local_ids:
+                neighbor_ids.add(edge.target_id)
+
+    pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=True)
+    container_w = max(420, max((x + DEFAULT_NODE_WIDTH for x, _ in pos.values()), default=360) + 50)
+    container_h = max(232, max((y + DEFAULT_NODE_HEIGHT for _, y in pos.values()), default=160) + 62)
+
+    nodes_out: list[dict[str, Any]] = []
+    for n in descendants:
+        nx, ny = pos[n.id]
+        nodes_out.append({
+            "id": n.id,
+            "name": n.name,
+            "node_type": n.node_type.value,
+            "x": 40 + nx,
+            "y": 52 + ny,
+            "width": DEFAULT_NODE_WIDTH,
+            "height": DEFAULT_NODE_HEIGHT,
+            "child_count": len(graph.get_children(n.id)) if n.node_type == NodeType.NET else 0,
+            "metadata": n.metadata,
+        })
+
+    parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
+    parent_net_id = parent_node.id if (parent_node and parent_node.node_type == NodeType.NET) else None
+
+    ext_x = 40 + container_w + 60
+    ext_nodes_out: list[dict[str, Any]] = []
+    for idx, nid in enumerate(sorted(neighbor_ids)):
+        n_obj = graph.nodes.get(nid)
+        if not n_obj:
+            continue
+        ext_nodes_out.append({
+            "id": n_obj.id,
+            "name": n_obj.name,
+            "node_type": NodeType.EXTERNAL.value,
+            "x": ext_x,
+            "y": 40 + idx * 90,
+            "width": DEFAULT_NODE_WIDTH,
+            "height": DEFAULT_NODE_HEIGHT,
+            "metadata": n_obj.metadata,
+        })
+
+    edges_out = [e.to_dict() for e in relevant_edges]
+
+    # Build Mermaid snippet for AI copy / preview
+    mmd_lines = [
+        "flowchart LR",
+        "    classDef recovery fill:#f8cecc,stroke:#b85450,stroke-dasharray: 4 2;",
+        "    classDef condition fill:#fff2cc,stroke:#d6b656;",
+        "    classDef external fill:#f5f5f5,stroke:#666,stroke-dasharray: 5 5;",
+    ]
+    for n in sorted(descendants, key=lambda item: item.name):
+        mmd_lines.append(_format_node_decl(n))
+    for nid in sorted(neighbor_ids):
+        if nid in graph.nodes:
+            mmd_lines.append(
+                f'    {safe_mermaid_id(nid)}["{_escape_label(graph.nodes[nid].name)} (External)"]:::external'
+            )
+    for e in relevant_edges:
+        mmd_lines.append(_format_edge(e))
+
+    return {
+        "net": {
+            "id": net.id,
+            "name": net.name,
+            "parent_net_id": parent_net_id,
+            "x": 40,
+            "y": 40,
+            "width": container_w,
+            "height": container_h,
+            "metadata": net.metadata,
+        },
+        "nodes": nodes_out,
+        "external_nodes": ext_nodes_out,
+        "edges": edges_out,
+        "mermaid": "\n".join(mmd_lines),
+    }
+
+
+def _compute_impact(graph: JobGraph, start_id: str, direction: str) -> dict[str, Any]:
+    if start_id not in graph.nodes:
+        raise KeyError(f"ノードが見つかりません: {start_id}")
+
+    outgoing: dict[str, list[JobEdge]] = {}
+    incoming: dict[str, list[JobEdge]] = {}
+    for e in graph.edges:
+        outgoing.setdefault(e.source_id, []).append(e)
+        incoming.setdefault(e.target_id, []).append(e)
+
+    up_nodes: set[str] = set()
+    down_nodes: set[str] = set()
+    hi_edges: list[dict[str, str]] = []
+    seen_edges: set[tuple[str, str, str]] = set()
+
+    if direction in {"up", "both"}:
+        q = deque([start_id])
+        visited = {start_id}
+        while q:
+            cur = q.popleft()
+            for e in incoming.get(cur, []):
+                key = (e.source_id, e.target_id, e.edge_type.value)
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    hi_edges.append({"source_id": e.source_id, "target_id": e.target_id, "edge_type": e.edge_type.value})
+                if e.source_id not in visited:
+                    visited.add(e.source_id)
+                    up_nodes.add(e.source_id)
+                    q.append(e.source_id)
+
+    if direction in {"down", "both"}:
+        q = deque([start_id])
+        visited = {start_id}
+        while q:
+            cur = q.popleft()
+            for e in outgoing.get(cur, []):
+                key = (e.source_id, e.target_id, e.edge_type.value)
+                if key not in seen_edges:
+                    seen_edges.add(key)
+                    hi_edges.append({"source_id": e.source_id, "target_id": e.target_id, "edge_type": e.edge_type.value})
+                if e.target_id not in visited:
+                    visited.add(e.target_id)
+                    down_nodes.add(e.target_id)
+                    q.append(e.target_id)
+
+    affected_nets: set[str] = set()
+    for nid in up_nodes | down_nodes | {start_id}:
+        owner = _resolve_owning_net(graph, nid)
+        if owner:
+            affected_nets.add(owner)
+
+    return {
+        "node_id": start_id,
+        "direction": direction,
+        "upstream_nodes": sorted(up_nodes),
+        "downstream_nodes": sorted(down_nodes),
+        "highlight_edges": hi_edges,
+        "affected_nets": sorted(affected_nets),
+    }
+
+
+def _build_focus_payload(
+    graph: JobGraph,
+    node_id: str,
+    direction: str,
+    mode: str,
+    net_id: str = "",
+    hide_recovery: bool = False,
+) -> dict[str, Any]:
+    """Build a compact re-laid-out L1 or L2 subgraph containing only impact-related nodes."""
+    impact = _compute_impact(graph, node_id, direction)
+    active_ids = set(impact["upstream_nodes"]) | set(impact["downstream_nodes"]) | {node_id}
+
+    if mode == "l1":
+        focus_roots: set[str] = set()
+        for nid in active_ids:
+            rn = _resolve_root_net(graph, nid)
+            if rn:
+                focus_roots.add(rn)
+        groups = sorted(graph.get_groups(), key=lambda n: n.name)
+        nets = sorted([n for n in graph.get_root_nets() if n.id in focus_roots], key=lambda n: n.name)
+        externals = sorted(
+            [n for n in graph.nodes.values() if n.node_type == NodeType.EXTERNAL and n.id in focus_roots],
+            key=lambda n: n.name,
+        )
+        nets_by_group: dict[Optional[str], list[JobNode]] = {}
+        for net in nets:
+            nets_by_group.setdefault(graph.get_ancestor_group_id(net.id), []).append(net)
+
+        l1_edges: list[dict[str, str]] = []
+        raw_l1_edges: list[JobEdge] = []
+        seen_l1: set[tuple[str, str, str]] = set()
+        for e in graph.edges:
+            s_net = _resolve_root_net(graph, e.source_id)
+            t_net = _resolve_root_net(graph, e.target_id)
+            if s_net and t_net and s_net != t_net and s_net in focus_roots and t_net in focus_roots:
+                key = (s_net, t_net, e.label)
+                if key not in seen_l1:
+                    seen_l1.add(key)
+                    raw_l1_edges.append(JobEdge(source_id=s_net, target_id=t_net, edge_type=EdgeType.CROSS_NET, label=e.label))
+                    l1_edges.append({"source_id": s_net, "target_id": t_net, "edge_type": EdgeType.CROSS_NET.value, "label": e.label})
+
+        group_boxes: list[dict[str, Any]] = []
+        net_boxes: list[dict[str, Any]] = []
+        cols = 2
+        cur_col_y = [40, 40]
+        col_x_start = [40, 500]
+        g_idx = 0
+        for grp in groups:
+            grp_nets = nets_by_group.get(grp.id, [])
+            if not grp_nets:
+                continue
+            col = g_idx % cols
+            g_idx += 1
+            gx, gy = col_x_start[col], cur_col_y[col]
+            sub_pos = compute_node_positions(grp_nets, raw_l1_edges, prefer_native_coords=False)
+            gw = max(380, max((x + DEFAULT_NODE_WIDTH for x, _ in sub_pos.values()), default=240) + 30)
+            gh = max(140, max((y + DEFAULT_NODE_HEIGHT for _, y in sub_pos.values()), default=120) + 30)
+            group_boxes.append({"id": grp.id, "name": grp.name, "x": gx, "y": gy, "width": gw, "height": gh})
+            for net in grp_nets:
+                nx, ny = sub_pos[net.id]
+                net_boxes.append({
+                    "id": net.id, "name": net.name, "node_type": NodeType.NET.value, "group_id": grp.id,
+                    "x": gx + nx, "y": gy + ny, "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT,
+                    "child_count": len(graph.get_net_descendants(net.id)), "metadata": net.metadata,
+                })
+            cur_col_y[col] = gy + gh + 40
+
+        bottom_y = max(cur_col_y)
+        for net in nets_by_group.get(None, []):
+            net_boxes.append({
+                "id": net.id, "name": net.name, "node_type": NodeType.NET.value, "group_id": None,
+                "x": 40, "y": bottom_y, "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT,
+                "child_count": len(graph.get_net_descendants(net.id)), "metadata": net.metadata,
+            })
+            bottom_y += 90
+
+        ext_boxes: list[dict[str, Any]] = []
+        for idx, ext in enumerate(externals):
+            ext_boxes.append({
+                "id": ext.id, "name": ext.name, "node_type": NodeType.EXTERNAL.value,
+                "x": 40 + (idx % 5) * 200, "y": bottom_y + (idx // 5) * 90,
+                "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT, "metadata": ext.metadata,
+            })
+
+        return {
+            "mode": "l1",
+            "impact": impact,
+            "l1": {"groups": group_boxes, "nets": net_boxes, "externals": ext_boxes, "edges": l1_edges},
+        }
+
+    net = graph.nodes.get(net_id)
+    if net is None or net.node_type != NodeType.NET:
+        raise KeyError(f"ジョブネット/ネットワークが見つかりません: {net_id}")
+    descendants = [n for n in graph.get_children(net.id) if n.id in active_ids]
+    if hide_recovery:
+        descendants = [n for n in descendants if n.node_type != NodeType.RECOVERY]
+    local_ids = {n.id for n in descendants}
+    relevant_edges: list[JobEdge] = []
+    neighbor_ids: set[str] = set()
+    for edge in graph.edges:
+        if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
+            continue
+        if (edge.source_id in local_ids and edge.target_id in active_ids) or (
+            edge.target_id in local_ids and edge.source_id in active_ids
+        ):
+            relevant_edges.append(edge)
+            if edge.source_id not in local_ids:
+                neighbor_ids.add(edge.source_id)
+            if edge.target_id not in local_ids:
+                neighbor_ids.add(edge.target_id)
+
+    pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=False)
+    cw = max(420, max((x + DEFAULT_NODE_WIDTH for x, _ in pos.values()), default=360) + 50)
+    ch = max(232, max((y + DEFAULT_NODE_HEIGHT for _, y in pos.values()), default=160) + 62)
+    nodes_out = [
+        {
+            "id": n.id, "name": n.name, "node_type": n.node_type.value,
+            "x": 40 + pos[n.id][0], "y": 52 + pos[n.id][1],
+            "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT,
+            "child_count": len(graph.get_children(n.id)) if n.node_type == NodeType.NET else 0,
+            "metadata": n.metadata,
+        }
+        for n in descendants
+    ]
+    ext_nodes_out = [
+        {
+            "id": graph.nodes[nid].id, "name": graph.nodes[nid].name, "node_type": NodeType.EXTERNAL.value,
+            "x": 40 + cw + 60, "y": 40 + idx * 90,
+            "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT, "metadata": graph.nodes[nid].metadata,
+        }
+        for idx, nid in enumerate(sorted(neighbor_ids))
+        if nid in graph.nodes
+    ]
+    parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
+    parent_net_id = parent_node.id if (parent_node and parent_node.node_type == NodeType.NET) else None
+    return {
+        "mode": "l2",
+        "impact": impact,
+        "l2": {
+            "net": {"id": net.id, "name": net.name, "parent_net_id": parent_net_id, "x": 40, "y": 40, "width": cw, "height": ch, "metadata": net.metadata},
+            "nodes": nodes_out,
+            "external_nodes": ext_nodes_out,
+            "edges": [e.to_dict() for e in relevant_edges],
+            "mermaid": "",
+        },
+    }
+
+
+def _node_detail_dict(graph: JobGraph, node: JobNode, orphans: set[str]) -> dict[str, Any]:
+    preds = [
+        {"id": e.source_id, "name": graph.nodes[e.source_id].name if e.source_id in graph.nodes else e.source_id, "type": e.edge_type.value}
+        for e in graph.edges if e.target_id == node.id
+    ]
+    succs = [
+        {"id": e.target_id, "name": graph.nodes[e.target_id].name if e.target_id in graph.nodes else e.target_id, "type": e.edge_type.value}
+        for e in graph.edges if e.source_id == node.id
+    ]
+    byte_len = len(node.name.encode("cp932", errors="replace"))
+    return {
+        "id": node.id,
+        "name": node.name,
+        "node_type": node.node_type.value,
+        "parent_id": node.parent_id,
+        "is_orphan": node.id in orphans,
+        "over_30b": byte_len > 30,
+        "byte_len_cp932": byte_len,
+        "metadata": node.metadata,
+        "predecessors": preds,
+        "successors": succs,
+    }
+
+
+def _graph_summary_payload(graph: JobGraph, source_label: str) -> dict[str, Any]:
+    s = graph.summary()
+    over30b = sum(
+        1
+        for n in graph.nodes.values()
+        if n.node_type != NodeType.EXTERNAL and len(n.name.encode("cp932", errors="replace")) > 30
+    )
+    s["over30b_count"] = over30b
+    s["source_label"] = source_label
+    return s
+
+
+def handle_api(
+    method: str,
+    path: str,
+    query: dict[str, list[str]],
+    body_bytes: bytes,
+    state: GuiState,
+) -> tuple[int, str, bytes, dict[str, str]]:
+    """Dispatch a local REST API request and return (status, content_type, body, extra_headers)."""
+    body: dict[str, Any] = {}
+    if body_bytes:
+        try:
+            body = json.loads(body_bytes.decode("utf-8"))
+        except Exception as exc:
+            return _json_resp(400, {"error": f"JSON形式が不正です: {exc}"})
+
+    try:
+        if method == "GET" and path == "/api/health":
+            samples = []
+            for key, fname in (("jp1", "jp1_sample.ajs"), ("jp1-da", "jp1_da_sample.xlsx"), ("aauto", "aauto_networks.csv")):
+                if (state.samples_dir / fname).exists():
+                    samples.append(key)
+            samples.append("demo-1200")
+            return _json_resp(200, {
+                "status": "ok",
+                "version": __version__,
+                "has_tkinter": _has_tkinter(),
+                "samples_available": samples,
+                "default_out_dir": str(state.default_out_dir),
+            })
+
+        if method == "POST" and path == "/api/upload":
+            filename = Path(str(body.get("filename") or "upload.dat")).name
+            raw_b64 = str(body.get("content_base64") or "")
+            raw = base64.b64decode(raw_b64)
+            dest = state.uploads_dir / f"{uuid.uuid4().hex[:8]}_{filename}"
+            dest.write_bytes(raw)
+            return _json_resp(200, {"path": str(dest), "filename": filename, "size": len(raw)})
+
+        if method == "POST" and path == "/api/browse":
+            if not _has_tkinter():
+                return _json_resp(200, {"supported": False, "path": ""})
+            mode = body.get("mode", "file")
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            try:
+                if mode == "dir":
+                    selected = filedialog.askdirectory(title="出力先フォルダを選択")
+                else:
+                    selected = filedialog.askopenfilename(title="入力ファイルを選択")
+            finally:
+                root.destroy()
+            return _json_resp(200, {"supported": True, "path": selected or ""})
+
+        if method == "POST" and path == "/api/csv-headers":
+            target = Path(str(body.get("path") or ""))
+            encoding = str(body.get("encoding") or "auto")
+            if not target.exists():
+                return _json_resp(404, {"error": f"ファイルが見つかりません: {target}"})
+            if target.suffix.lower() in {".xlsx", ".xlsm"}:
+                return _json_resp(200, {"kind": "xlsx", "sheets": list_xlsx_sheets(target)})
+            text = read_text_safe(target, encoding=encoding)
+            reader = csv.reader(io.StringIO(text))
+            rows = []
+            for idx, r in enumerate(reader):
+                rows.append(r)
+                if idx >= 3:
+                    break
+            headers = rows[0] if rows else []
+            preview = rows[1:4] if len(rows) > 1 else []
+            return _json_resp(200, {"kind": "csv", "headers": headers, "preview": preview})
+
+        if method == "POST" and path == "/api/save-mapping":
+            mapping_obj = body.get("mapping")
+            if not isinstance(mapping_obj, dict):
+                return _json_resp(400, {"error": "mappingオブジェクトが必要です"})
+            dest = state.uploads_dir / f"mapping_{uuid.uuid4().hex[:8]}.json"
+            dest.write_text(json.dumps(mapping_obj, ensure_ascii=False, indent=2), encoding="utf-8")
+            return _json_resp(200, {"path": str(dest)})
+
+        if method == "POST" and path == "/api/load-sample":
+            sample_name = str(body.get("sample") or "")
+            graph, label, sample_paths = _load_sample_graph(sample_name, state)
+            state.set_graph(graph, label)
+            return _json_resp(200, {
+                "summary": _graph_summary_payload(graph, label),
+                "sample_paths": sample_paths,
+            })
+
+        if method == "POST" and path == "/api/load":
+            source = str(body.get("source") or "")
+            input_path = str(body.get("input") or "")
+            graph = _parse_source(
+                source=source,
+                input_path=input_path,
+                jobs_path=body.get("jobs"),
+                sheet_name=body.get("sheet"),
+                mapping_path=body.get("mapping"),
+                encoding=str(body.get("encoding") or "auto"),
+            )
+            label = f"{source}: {Path(input_path).name}"
+            state.set_graph(graph, label)
+            return _json_resp(200, {"summary": _graph_summary_payload(graph, label)})
+
+        if method == "POST" and path == "/api/convert":
+            source = str(body.get("source") or "")
+            input_path = str(body.get("input") or "")
+            if not source or not input_path:
+                return _json_resp(400, {"error": "入力形式と入力ファイルを指定してください"})
+            out_dir_raw = str(body.get("out") or "").strip()
+            out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"run_{uuid.uuid4().hex[:6]}")
+            out_dir.mkdir(parents=True, exist_ok=True)
+            state.register_allowed_dir(out_dir)
+
+            job = state.create_job(str(out_dir))
+
+            def worker() -> None:
+                try:
+                    job.logs.append(f"解析開始: source={source}, input={Path(input_path).name}")
+                    graph = _parse_source(
+                        source=source,
+                        input_path=input_path,
+                        jobs_path=body.get("jobs"),
+                        sheet_name=body.get("sheet"),
+                        mapping_path=body.get("mapping"),
+                        encoding=str(body.get("encoding") or "auto"),
+                    )
+                    label = f"{source}: {Path(input_path).name}"
+                    state.set_graph(graph, label)
+                    s = _graph_summary_payload(graph, label)
+                    job.summary = s
+                    job.logs.append(
+                        f"解析完了: ノード={s['total_nodes']} (NET={s['nodes_by_type']['net']}), エッジ={s['total_edges']}, 孤立候補={s['orphan_job_count']}"
+                    )
+
+                    outputs: list[dict[str, str]] = []
+                    hide_rec = bool(body.get("hide_recovery", False))
+                    split_by = str(body.get("split_by") or "group")
+                    max_nodes = int(body.get("max_nodes") or 500)
+
+                    if body.get("emit_drawio", True):
+                        d_files = render_drawio(graph, out_dir=out_dir, split_by=split_by, hide_recovery=hide_rec)
+                        job.logs.append(f"[draw.io] {len(d_files)} ファイル生成 ({split_by})")
+                        for p in d_files[:10]:
+                            outputs.append({"kind": "drawio", "name": str(p.relative_to(out_dir)), "path": str(p)})
+                        if len(d_files) > 10:
+                            outputs.append({"kind": "drawio", "name": f"... 他 {len(d_files) - 10} ファイル", "path": str(d_files[0])})
+
+                    if body.get("emit_mermaid", True):
+                        m_files = render_mermaid(graph, out_dir=out_dir, hide_recovery=hide_rec, max_nodes=max_nodes)
+                        job.logs.append(f"[Mermaid] {len(m_files)} ファイル生成 (max_nodes={max_nodes})")
+                        for key in ("index", "l1"):
+                            if key in m_files:
+                                p = m_files[key]
+                                outputs.append({"kind": "mermaid", "name": str(p.relative_to(out_dir)), "path": str(p)})
+
+                    if body.get("emit_da", False):
+                        da_x, da_c = render_jp1_da(graph, out_dir=out_dir)
+                        job.logs.append(f"[JP1 DA] {da_x.name}, {da_c.name} 生成")
+                        outputs.append({"kind": "jp1-da", "name": str(da_x.relative_to(out_dir)), "path": str(da_x)})
+                        outputs.append({"kind": "jp1-da", "name": str(da_c.relative_to(out_dir)), "path": str(da_c)})
+
+                    if body.get("emit_ledger", True):
+                        lp = render_ledger_csv(graph, out_dir / "ledger.csv")
+                        job.logs.append(f"[台帳CSV] {lp.name} 生成")
+                        outputs.append({"kind": "ledger", "name": lp.name, "path": str(lp)})
+
+                    if body.get("emit_ir", True):
+                        irp = out_dir / "ir.json"
+                        irp.write_text(graph.to_json(indent=2), encoding="utf-8")
+                        job.logs.append(f"[IR JSON] {irp.name} 生成")
+                        outputs.append({"kind": "ir", "name": irp.name, "path": str(irp)})
+
+                    job.outputs = outputs
+                    job.status = "done"
+                    job.logs.append("すべての処理が正常に完了しました。")
+                except Exception as exc:
+                    job.status = "error"
+                    job.error = str(exc)
+                    job.logs.append(f"[エラー] {exc}")
+
+            threading.Thread(target=worker, daemon=True).start()
+            return _json_resp(202, {"job_id": job.job_id, "out_dir": str(out_dir)})
+
+        if method == "GET" and path.startswith("/api/jobs/"):
+            job_id = path.split("/api/jobs/", 1)[1]
+            job = state.get_job(job_id)
+            if job is None:
+                return _json_resp(404, {"error": "指定されたジョブが見つかりません"})
+            return _json_resp(200, job.to_dict())
+
+        if method == "GET" and path == "/api/graph/summary":
+            graph, label = state.get_graph()
+            if graph is None:
+                return _json_resp(200, {"loaded": False})
+            return _json_resp(200, {"loaded": True, "summary": _graph_summary_payload(graph, label)})
+
+        if method == "GET" and path == "/api/graph/tree":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            orphans = set(graph.detect_orphan_jobs())
+            q = (query.get("q", [""])[0] or "").strip().lower()
+            flt = (query.get("filter", ["all"])[0] or "all").strip()
+            net_id = (query.get("net_id", [""])[0] or "").strip()
+
+            if net_id and not q and flt == "all":
+                children = sorted(graph.get_children(net_id), key=lambda n: n.name)
+                items = []
+                for c in children:
+                    d = _node_detail_dict(graph, c, orphans)
+                    if c.node_type == NodeType.NET:
+                        d["child_count"] = len(graph.get_children(c.id))
+                    items.append(d)
+                return _json_resp(200, {
+                    "mode": "children",
+                    "net_id": net_id,
+                    "items": items,
+                })
+
+            if not q and flt == "all":
+                groups = sorted(graph.get_groups(), key=lambda n: n.name)
+                nets = sorted(graph.get_root_nets(), key=lambda n: n.name)
+                return _json_resp(200, {
+                    "mode": "hierarchy",
+                    "groups": [{"id": g.id, "name": g.name} for g in groups],
+                    "nets": [
+                        {
+                            "id": n.id,
+                            "name": n.name,
+                            "group_id": graph.get_ancestor_group_id(n.id),
+                            "child_count": len(graph.get_children(n.id)),
+                        }
+                        for n in nets
+                    ],
+                })
+
+            # Search / Filter mode
+            matched: list[dict[str, Any]] = []
+            for node in sorted(graph.nodes.values(), key=lambda item: item.id):
+                if flt == "orphan" and node.id not in orphans:
+                    continue
+                if flt == "recovery" and node.node_type != NodeType.RECOVERY:
+                    continue
+                if flt == "condition" and node.node_type != NodeType.CONDITION:
+                    continue
+                if flt == "external" and node.node_type != NodeType.EXTERNAL:
+                    continue
+                if flt == "warn30b" and (
+                    node.node_type == NodeType.EXTERNAL
+                    or len(node.name.encode("cp932", errors="replace")) <= 30
+                ):
+                    continue
+                if q:
+                    hay = " ".join([
+                        node.id,
+                        node.name,
+                        str(node.metadata.get("command") or ""),
+                        str(node.metadata.get("host") or ""),
+                        str(node.metadata.get("comment") or ""),
+                    ]).lower()
+                    if q not in hay:
+                        continue
+                item = _node_detail_dict(graph, node, orphans)
+                item["owning_net_id"] = _resolve_owning_net(graph, node.id)
+                matched.append(item)
+                if len(matched) >= 200:
+                    break
+            return _json_resp(200, {"mode": "search", "items": matched})
+
+        if method == "GET" and path == "/api/graph/node":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            nid = query.get("id", [""])[0]
+            node = graph.nodes.get(nid)
+            if node is None:
+                return _json_resp(404, {"error": f"ノードが見つかりません: {nid}"})
+            orphans = set(graph.detect_orphan_jobs())
+            data = _node_detail_dict(graph, node, orphans)
+            data["owning_net_id"] = _resolve_owning_net(graph, nid)
+            return _json_resp(200, data)
+
+        if method == "GET" and path == "/api/graph/l1":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            return _json_resp(200, _build_l1_payload(graph))
+
+        if method == "GET" and path == "/api/graph/l2":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            net_id = query.get("net_id", [""])[0]
+            hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
+            cache_key = (net_id, hide_rec)
+            with state.lock:
+                cached = state.l2_cache.get(cache_key)
+            if cached is not None:
+                return _json_resp(200, cached)
+            payload = _build_l2_payload(graph, net_id, hide_recovery=hide_rec)
+            with state.lock:
+                state.l2_cache[cache_key] = payload
+            return _json_resp(200, payload)
+
+        if method == "GET" and path == "/api/graph/impact":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            nid = query.get("node_id", [""])[0]
+            direction = query.get("direction", ["both"])[0]
+            return _json_resp(200, _compute_impact(graph, nid, direction))
+
+        if method == "GET" and path == "/api/graph/focus":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            nid = query.get("node_id", [""])[0]
+            direction = query.get("direction", ["both"])[0]
+            mode = query.get("mode", ["l1"])[0]
+            net_id = query.get("net_id", [""])[0]
+            hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
+            return _json_resp(200, _build_focus_payload(graph, nid, direction, mode, net_id=net_id, hide_recovery=hide_rec))
+
+        if method == "POST" and path == "/api/diff":
+            def resolve_side(side: dict[str, Any]) -> JobGraph:
+                mode = side.get("mode", "file")
+                if mode == "current":
+                    cur_g, _ = state.get_graph()
+                    if cur_g is None:
+                        raise ValueError("現在読み込まれているグラフがありません")
+                    return cur_g
+                if mode == "sample":
+                    g, _, _ = _load_sample_graph(str(side.get("sample") or "aauto"), state)
+                    return g
+                return _parse_source(
+                    source=str(side.get("source") or "ir"),
+                    input_path=str(side.get("input") or ""),
+                    jobs_path=side.get("jobs"),
+                    sheet_name=side.get("sheet"),
+                    encoding=str(side.get("encoding") or "auto"),
+                )
+
+            old_g = resolve_side(body.get("old") or {})
+            new_g = resolve_side(body.get("new") or {})
+            id_map = load_id_map(body.get("id_map") or None)
+            result = compare_graphs(old_g, new_g, id_map=id_map)
+            resp = result.to_dict()
+
+            out_dir_raw = str(body.get("out_dir") or "").strip()
+            out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"diff_{uuid.uuid4().hex[:6]}")
+            state.register_allowed_dir(out_dir)
+            md_path, json_path = write_diff_report(result, out_dir)
+            resp["report_files"] = {
+                "out_dir": str(out_dir),
+                "md_path": str(md_path),
+                "json_path": str(json_path),
+                "md_download": f"/api/download?path={quote(str(md_path))}",
+                "json_download": f"/api/download?path={quote(str(json_path))}",
+            }
+            return _json_resp(200, resp)
+
+        if method == "GET" and path == "/api/da/preview":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            warnings_only = query.get("warnings_only", ["0"])[0] in {"1", "true", "yes"}
+            rows, stats = build_da_rows(graph)
+            sec_headers = rows[0]
+            col_headers = rows[1]
+            data_rows = rows[2:]
+            if warnings_only:
+                data_rows = [r for r in data_rows if r[-1].strip()]
+            return _json_resp(200, {
+                "section_headers": sec_headers,
+                "headers": col_headers,
+                "rows": data_rows[:500],
+                "truncated": len(data_rows) > 500,
+                "total_filtered_rows": len(data_rows),
+                "stats": stats,
+            })
+
+        if method == "POST" and path == "/api/da/export":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            out_dir_raw = str(body.get("out_dir") or "").strip()
+            out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"da_{uuid.uuid4().hex[:6]}")
+            state.register_allowed_dir(out_dir)
+            xlsx_p, csv_p = render_jp1_da(graph, out_dir)
+            return _json_resp(200, {
+                "out_dir": str(out_dir),
+                "xlsx_path": str(xlsx_p),
+                "csv_path": str(csv_p),
+                "xlsx_download": f"/api/download?path={quote(str(xlsx_p))}",
+                "csv_download": f"/api/download?path={quote(str(csv_p))}",
+            })
+
+        if method == "GET" and path == "/api/download":
+            raw_path = query.get("path", [""])[0]
+            if not raw_path or not state.is_path_allowed(raw_path):
+                return _json_resp(403, {"error": "許可されていないファイルパスです"})
+            target = Path(raw_path).resolve()
+            if not target.is_file():
+                return _json_resp(404, {"error": "ファイルが存在しません"})
+            mime = "application/octet-stream"
+            suf = target.suffix.lower()
+            if suf == ".csv":
+                mime = "text/csv; charset=utf-8"
+            elif suf == ".json":
+                mime = "application/json; charset=utf-8"
+            elif suf == ".md":
+                mime = "text/markdown; charset=utf-8"
+            elif suf in {".drawio", ".xml"}:
+                mime = "application/xml; charset=utf-8"
+            elif suf == ".xlsx":
+                mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            extra = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(target.name)}"}
+            return 200, mime, target.read_bytes(), extra
+
+        if method == "POST" and path == "/api/open-folder":
+            raw_path = str(body.get("path") or "")
+            if not raw_path or not state.is_path_allowed(raw_path):
+                return _json_resp(403, {"error": "許可されていないフォルダです"})
+            target = Path(raw_path).resolve()
+            if not target.exists():
+                return _json_resp(404, {"error": "フォルダが見つかりません"})
+            if sys.platform.startswith("win"):
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(target)])
+            else:
+                subprocess.Popen(["xdg-open", str(target)])
+            return _json_resp(200, {"opened": str(target)})
+
+        return _json_resp(404, {"error": f"APIエンドポイントが見つかりません: {method} {path}"})
+    except KeyError as exc:
+        return _json_resp(404, {"error": str(exc)})
+    except Exception as exc:
+        return _json_resp(500, {"error": str(exc)})

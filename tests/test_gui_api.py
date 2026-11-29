@@ -1,0 +1,192 @@
+"""End-to-end HTTP API & security tests for BatchDrawIO offline GUI."""
+
+from __future__ import annotations
+
+import base64
+import json
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+from batchdrawio.gui.server import create_gui_server
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+SAMPLES_DIR = REPO_ROOT / "samples"
+
+
+class TestBatchDrawIOGuiApi(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = create_gui_server(port=0, token="test-secret-token", repo_root=REPO_ROOT)
+        cls.port = cls.server.server_address[1]
+        cls.base_url = f"http://127.0.0.1:{cls.port}"
+        cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def _req(
+        self,
+        method: str,
+        path: str,
+        body: dict | None = None,
+        token: str | None = "test-secret-token",
+    ) -> tuple[int, dict[str, str], bytes]:
+        headers = {}
+        if token is not None:
+            headers["X-BatchDrawIO-Token"] = token
+        data = None
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(f"{self.base_url}{path}", data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers), resp.read()
+        except urllib.error.HTTPError as err:
+            return err.code, dict(err.headers), err.read()
+
+    def _json(self, method: str, path: str, body: dict | None = None) -> dict:
+        status, _, raw = self._req(method, path, body=body)
+        self.assertIn(status, (200, 202), raw.decode("utf-8", errors="replace"))
+        return json.loads(raw.decode("utf-8"))
+
+    def test_security_token_csp_and_static_assets(self) -> None:
+        # 1) Missing/invalid token rejected with 403
+        st_no_tok, _, _ = self._req("GET", "/api/health", token=None)
+        self.assertEqual(st_no_tok, 403)
+        st_bad_tok, _, _ = self._req("GET", "/api/health", token="wrong")
+        self.assertEqual(st_bad_tok, 403)
+
+        # 2) Valid token returns ok
+        health = self._json("GET", "/api/health")
+        self.assertEqual(health["status"], "ok")
+
+        # 3) HTML has strict offline CSP and no external CDN URLs
+        st_idx, hdrs, idx_bytes = self._req("GET", "/", token=None)
+        self.assertEqual(st_idx, 200)
+        csp = hdrs.get("Content-Security-Policy", "")
+        self.assertIn("default-src 'self'", csp)
+        html_text = idx_bytes.decode("utf-8")
+        self.assertNotIn("https://", html_text)
+        self.assertNotIn("http://", html_text)
+        self.assertIn("5. 使い方・ガイド", html_text)
+
+        for asset in ("/styles.css", "/app.js", "/svg_viewer.js"):
+            st_a, _, _ = self._req("GET", asset, token=None)
+            self.assertEqual(st_a, 200)
+
+    def test_sample_load_tree_impact_and_1200_scale(self) -> None:
+        # Load JP1 sample and check L1 / L2 / tree / impact
+        res = self._json("POST", "/api/load-sample", {"sample": "jp1"})
+        self.assertEqual(res["summary"]["nodes_by_type"]["net"], 2)
+
+        l1 = self._json("GET", "/api/graph/l1")
+        self.assertEqual(len(l1["nets"]), 2)
+        self.assertGreaterEqual(len(l1["edges"]), 1)
+
+        net_id = urllib.parse.quote("/GRP_SALES/NET_DAILY_SALES", safe="")
+        l2 = self._json("GET", f"/api/graph/l2?net_id={net_id}&hide_recovery=0")
+        self.assertEqual(len(l2["nodes"]), 5)
+        self.assertIn("flowchart LR", l2["mermaid"])
+
+        # Impact analysis downstream from WATCH_POS
+        watch_id = urllib.parse.quote("/GRP_SALES/NET_DAILY_SALES/WATCH_POS", safe="")
+        imp = self._json("GET", f"/api/graph/impact?node_id={watch_id}&direction=down")
+        self.assertIn("/GRP_SALES/NET_DAILY_SALES/CALC_SALES", imp["downstream_nodes"])
+        self.assertIn("/GRP_ACCT/NET_NIGHT_ACCT", imp["affected_nets"])
+
+        # Orphan filter in tree
+        orphan_tree = self._json("GET", "/api/graph/tree?filter=orphan")
+        self.assertEqual(len(orphan_tree["items"]), 1)
+        self.assertEqual(orphan_tree["items"][0]["name"], "ORPHAN_AUDIT")
+
+        # 1,200 jobs scale responsiveness check (< 2.5s for load + L1 + L2 + focus)
+        t0 = time.perf_counter()
+        s1200 = self._json("POST", "/api/load-sample", {"sample": "demo-1200"})
+        self.assertEqual(s1200["summary"]["nodes_by_type"]["net"], 40)
+        l1_big = self._json("GET", "/api/graph/l1")
+        self.assertEqual(len(l1_big["nets"]), 40)
+        l2_big = self._json("GET", "/api/graph/l2?net_id=NET001&hide_recovery=0")
+        self.assertEqual(len(l2_big["nodes"]), 30)
+        focus_l1 = self._json("GET", "/api/graph/focus?node_id=NET002&direction=up&mode=l1")
+        self.assertEqual(focus_l1["mode"], "l1")
+        self.assertEqual({n["id"] for n in focus_l1["l1"]["nets"]}, {"NET001", "NET002"})
+        focus_l2 = self._json("GET", "/api/graph/focus?node_id=NET001%2FJOB003&direction=up&mode=l2&net_id=NET001")
+        self.assertEqual(focus_l2["mode"], "l2")
+        self.assertEqual(len(focus_l2["l2"]["nodes"]), 3)
+        self.assertLess(time.perf_counter() - t0, 2.5)
+
+    def test_upload_convert_download_and_traversal_block(self) -> None:
+        # Upload JP1-DA sample xlsx via base64 JSON API
+        raw_xlsx = (SAMPLES_DIR / "jp1_da_sample.xlsx").read_bytes()
+        up = self._json("POST", "/api/upload", {
+            "filename": "uploaded_da.xlsx",
+            "content_base64": base64.b64encode(raw_xlsx).decode("ascii"),
+        })
+        hdrs = self._json("POST", "/api/csv-headers", {"path": up["path"]})
+        self.assertEqual(hdrs["kind"], "xlsx")
+        self.assertIn("定義情報", hdrs["sheets"])
+
+        # Start async convert
+        start = self._json("POST", "/api/convert", {
+            "source": "jp1-da",
+            "input": up["path"],
+            "sheet": "定義情報",
+            "emit_drawio": True,
+            "emit_mermaid": True,
+            "emit_da": True,
+            "emit_ledger": True,
+            "emit_ir": True,
+            "split_by": "single",
+        })
+        job_id = start["job_id"]
+        job_state = None
+        for _ in range(50):
+            job_state = self._json("GET", f"/api/jobs/{job_id}")
+            if job_state["status"] != "running":
+                break
+            time.sleep(0.05)
+
+        self.assertIsNotNone(job_state)
+        self.assertEqual(job_state["status"], "done", job_state)
+        self.assertGreaterEqual(len(job_state["outputs"]), 4)
+
+        # Download one output file via ?token=
+        first_path = urllib.parse.quote(job_state["outputs"][0]["path"], safe="")
+        st_dl, _, dl_bytes = self._req("GET", f"/api/download?path={first_path}&token=test-secret-token", token=None)
+        self.assertEqual(st_dl, 200)
+        self.assertGreater(len(dl_bytes), 50)
+
+        # Path traversal / unauthorized path rejected with 403
+        bad_path = urllib.parse.quote(str(REPO_ROOT / "pyproject.toml"), safe="")
+        st_bad, _, _ = self._req("GET", f"/api/download?path={bad_path}")
+        self.assertEqual(st_bad, 403)
+
+    def test_diff_and_da_preview(self) -> None:
+        diff = self._json("POST", "/api/diff", {
+            "old": {"mode": "sample", "sample": "aauto"},
+            "new": {"mode": "sample", "sample": "jp1"},
+        })
+        self.assertGreater(diff["summary"]["matched_nodes"], 0)
+        self.assertGreater(diff["summary"]["removed_edges_count"], 0)
+
+        # Load A-AUTO sample and inspect DA preview (wait warnings exist)
+        self._json("POST", "/api/load-sample", {"sample": "aauto"})
+        da_all = self._json("GET", "/api/da/preview?warnings_only=0")
+        self.assertGreater(da_all["stats"]["total_units"], 10)
+        self.assertGreater(da_all["stats"]["wait_warning_count"], 0)
+        da_warn = self._json("GET", "/api/da/preview?warnings_only=1")
+        self.assertEqual(len(da_warn["rows"]), da_all["stats"]["warning_rows"])
+
+
+if __name__ == "__main__":
+    unittest.main()

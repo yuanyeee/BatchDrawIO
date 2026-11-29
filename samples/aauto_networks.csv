@@ -1,0 +1,4 @@
+ネットワークID,ネットワーク名称,業務グループ,起動時刻,トリガ種別,トリガ条件,先行ネットワーク,備考
+NET_DAILY_SALES,日次売上集計ネット,販売管理,18:00,FILE,D:\recv\pos_sales.csv,,日次POS取込と売上集計
+NET_NIGHT_ACCT,夜間会計仕訳ネット,経理会計,22:00,PREV,NET_DAILY_SALES.END,NET_DAILY_SALES,売上確定後に仕訳を作成
+NET_MONTH_RPT,月次帳票配信ネット,経理会計,06:00,PREV,NET_NIGHT_ACCT.END,NET_NIGHT_ACCT;EXT_BANK_DATA,外部銀行データ待ちあり

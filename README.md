@@ -1,0 +1,126 @@
+# BatchDrawIO
+
+**A-AUTO / JP1 ジョブ定義解析・可視化・移行Diff基盤（Python標準ライブラリのみ・完全オフライン動作）**
+
+外部パッケージのインストールや外部ネットワーク接続を一切必要とせず、社内オフライン環境・閉域網でも Python 3.10+ があれば即座に動作します。
+
+---
+
+## 主な特徴
+
+- **完全ゼロ依存**: Python標準ライブラリ（`csv`, `json`, `re`, `xml.etree.ElementTree`, `pathlib`, `argparse`, `hashlib` 等）のみで動作。`pip install` 不要。
+- **A-AUTO / JP1 両対応（Unified IR）**:
+  - JP1/AJS3 (`ajsprint -a` 出力テキスト): `unit=`, `ty=`, `el=`（GUI座標継承）, `ar=`, `eun=`（待ち合わせ）, `ncr=`（ジョブネットコネクタ）を解析。
+  - JP1/AJS3 - DA（Excelテンプレート `.xlsx`/`.xlsm`/CSV）: 双方向対応（`--source jp1-da` で図面化/Diff、`--emit-da` でA-AUTO等からDA投入用 `da_definitions.xlsx` を生成）。詳細は [docs/jp1_da_guide.md](docs/jp1_da_guide.md) 参照。
+  - A-AUTO（マスターCSV）: バージョン差異（A-AUTO 50 / Ver.7・8 / `mastercsv`）を JSON カラムマッピングで吸収（英語・日本語ヘッダ標準対応）。
+- **出力フォーマット選択（`--format drawio|mermaid|both`）**:
+  - **draw.io XML (`.drawio`)**: `single`（タブ切替＋L1→L2ハイパーリンク）/ `group`（グループ別分割）/ `net`（ネット別分割）。1,000ジョブ以上でも軽快に閲覧・編集可能。
+  - **Mermaid + AI可読Markdown**: `INDEX.md` + `L1_overview.md` + `l2/<net>.md`（80ノード超自動分割＋直下にジョブ一覧Markdownテーブル付与）。
+  - **Google Sheets / Excel台帳 (`ledger.csv`)**: `utf-8-sig`（BOM付きUTF-8）出力により文字化けせず即取り込み可能。孤立ジョブ候補フラグ（`Orphan_Flag`）自動付与。
+  - **Unified IR (`ir.json`)**: AIや他ツールによる機械解析・差分比較用の中間データ。
+- **新旧トポロジーDiff (`diff` サブコマンド)**:
+  - A-AUTOとJP1の `ir.json` を比較し、ノード・先行/後行エッジの欠落や追加を `diff_report.md` / `diff_report.json` に出力。
+
+---
+
+## クイックスタート（GUI・インストール不要）
+
+非エンジニアの方や対話的に調査したい場合は、**完全オフラインGUI（ブラウザ画面）**を利用できます。画面内に「5. 使い方・ガイド」タブとワンクリックのサンプル体験機能を内蔵しています。
+
+- **Windowsダブルクリック起動**: `start_gui.bat` をダブルクリック
+- **コマンド起動**:
+  ```powershell
+  python -m batchdrawio gui
+  ```
+- **社内配布用ポータブルZIP作成（Python未導入PC向け）**:
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File scripts\build_dist.ps1 -Mode embed
+  ```
+  生成された `dist\BatchDrawIO_Portable_win64.zip` を配布すると、受け取った側は **ZIP解凍 → `start_gui.bat` ダブルクリック** だけで利用できます。
+
+---
+
+## クイックスタート（CLI・インストール不要）
+
+リポジトリ直下でそのまま `python -m batchdrawio` を実行できます。
+
+### 1. JP1 `ajsprint` サンプルから draw.io・Mermaid・台帳・IR を一括生成
+
+```powershell
+python -m batchdrawio convert --source jp1 --input samples/jp1_sample.ajs --out demo_output/jp1 --format both --split-by single --emit-ir --emit-ledger
+```
+
+### 2. A-AUTO マスターCSV（CP932 / Shift-JIS）から可視化＋DA投入用Excelを一括生成
+
+```powershell
+python -m batchdrawio convert --source aauto --input samples/aauto_networks.csv --jobs samples/aauto_jobs.csv --out demo_output/aauto --format both --split-by group --emit-ir --emit-ledger --emit-da
+```
+
+### 2b. JP1/AJS3 - DA Excelテンプレート（`.xlsx` / `.xlsm`）から図面・IRを生成
+
+```powershell
+python -m batchdrawio convert --source jp1-da --input samples/jp1_da_sample.xlsx --out demo_output/jp1_da --format both --split-by single --emit-ir --emit-ledger
+```
+
+### 3. 大規模環境（1,000ジョブ以上）向け推奨オプション
+
+1,000ジョブ以上の環境では `--split-by group`（業務グループ単位で `.drawio` を分割）を推奨します。
+
+```powershell
+python -m batchdrawio convert --source jp1 --input prod_all.ajs --out out_prod --format both --split-by group --max-nodes 80 --emit-ir --emit-ledger
+```
+
+### 4. 新旧トポロジー Diff（A-AUTO ⇔ JP1）
+
+```powershell
+python -m batchdrawio diff --old demo_output/aauto/ir.json --new demo_output/jp1/ir.json --out demo_output/diff
+```
+
+### 5. 大規模デモデータの生成（ベンチマーク・検証用）
+
+```powershell
+python -m batchdrawio gen-demo --out demo_1200 --nets 40 --jobs-per-net 30
+```
+
+---
+
+## 全CLIオプション一覧（`convert`）
+
+| オプション | 説明 | デフォルト |
+| :--- | :--- | :--- |
+| `--source` | 入力種別（`jp1` / `jp1-da` / `aauto`） | 必須 |
+| `--input` | 入力ファイルパス（JP1は `.ajs` テキスト、JP1-DAは `.xlsx`/`.xlsm`/`.csv`、A-AUTOはCSV） | 必須 |
+| `--jobs` | A-AUTO用ジョブマスターCSVパス（ネットワークCSVと分離している場合） | なし |
+| `--sheet` | JP1-DA用Excelシート名（省略時は先頭シート） | 先頭シート |
+| `--mapping` | カラムマッピングJSONファイルパス | 内蔵デフォルト |
+| `--out` | 出力ディレクトリパス | 必須 |
+| `--format` | 出力形式（`drawio` / `mermaid` / `both`） | `both` |
+| `--split-by` | draw.io分割単位（`single` / `group` / `net`） | `group` |
+| `--hide-recovery` | リカバリージョブおよび異常時エッジを非表示にする | 無効 |
+| `--max-nodes` | Mermaid L2図の1ブロックあたり最大ノード数（超過時は自動分割） | `500` |
+| `--encoding` | 入力文字コード（`auto` / `cp932` / `utf-8` / `utf-8-sig`） | `auto` |
+| `--emit-ir` | 統一中間表現 `ir.json` を出力する | 無効 |
+| `--emit-ledger` | Google Sheets/Excel用台帳 `ledger.csv` を出力する | 無効 |
+| `--emit-da` | JP1/AJS3-DA投入用 `jp1_da/da_definitions.xlsx` と `.csv` を出力する | 無効 |
+
+---
+
+## A-AUTO カラムマッピングの調整方法
+
+実環境のA-AUTOマスターCSVのヘッダ名が異なる場合は、`samples/aauto_mapping.default.json` をコピーして項目名リストを追記し、`--mapping` で指定してください（Pythonコードの修正は不要です）。
+
+---
+
+## テストの実行
+
+```powershell
+python -m unittest discover -s tests -v
+```
+
+---
+
+## 関連ドキュメント・設計書
+
+- [提案書兼実施計画書](docs/proposal_and_plan.md)
+- [JP1/AJS3 - DA 設定・運用ガイド](docs/jp1_da_guide.md)
+- [GUI設計・実装計画書](docs/gui_design_and_plan.md)

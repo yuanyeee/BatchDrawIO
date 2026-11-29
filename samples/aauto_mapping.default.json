@@ -1,0 +1,30 @@
+{
+  "networks": {
+    "old_master": ["旧ﾏｽﾀ=(*)", "旧マスタ=(*)", "旧ﾏｽﾀ", "旧マスタ", "old_master"],
+    "network_id": ["network_id", "net_id", "NETID", "ネットワークID", "ネットワーク名", "NET_ID", "NET名", "ﾈｯﾄ名", "ネット名"],
+    "network_name": ["network_name", "net_name", "ネットワーク名称", "業務名", "NET_NAME"],
+    "group": ["group", "group_id", "business_domain", "業務グループ", "業務区分", "GROUP", "ｼｽﾃﾑｸｵﾘﾌｧｲｱ", "システムクオリファイア"],
+    "schedule": ["schedule", "start_time", "起動時刻", "スケジュール", "START_TIME", "時間指定"],
+    "trigger_type": ["trigger_type", "トリガ種別", "TRIGGER_TYPE", "ﾃﾞｰﾀ待ち", "データ待ち"],
+    "trigger_cond": ["trigger_cond", "トリガ条件", "TRIGGER_COND"],
+    "preceding_nets": ["preceding_nets", "preceding_network_id", "先行ネットワーク", "先行ネットワークID", "PRECEDING_NET", "前提NET", "前提ﾈｯﾄ"],
+    "succeeding_nets": ["後続NET", "後続ﾈｯﾄ", "後続ネットワーク", "succeeding_nets"],
+    "jcl_list": ["JCL", "jcl", "JCL一覧", "ジョブ一覧"],
+    "exec_class": ["実行区分", "exec_class"],
+    "effective_date": ["発効日", "effective_date"],
+    "comment": ["comment", "description", "備考", "説明", "COMMENT", "ﾈｯﾄﾜｰｸ略称", "ネットワーク略称"]
+  },
+  "jobs": {
+    "network_id": ["network_id", "net_id", "NETID", "ネットワークID", "ネットワーク名", "NET_ID", "NET名", "ﾈｯﾄ名", "ネット名"],
+    "job_id": ["job_id", "JOBID", "ジョブID", "ジョブ番号", "JOB_ID"],
+    "job_name": ["job_name", "ジョブ名", "ジョブ名称", "JOB_NAME"],
+    "job_type": ["job_type", "種別", "ジョブ種別", "JOB_TYPE"],
+    "command": ["command", "script", "実行コマンド", "コマンド", "スクリプト", "COMMAND"],
+    "host": ["host", "exec_host", "実行ホスト", "ホスト", "HOST"],
+    "preceding_jobs": ["preceding_jobs", "preceding_job", "先行ジョブ", "先行条件", "PRECEDING_JOB"],
+    "trigger_type": ["trigger_type", "トリガ種別", "TRIGGER_TYPE"],
+    "trigger_cond": ["trigger_cond", "トリガ条件", "TRIGGER_COND"],
+    "recovery_flag": ["recovery_flag", "リカバリフラグ", "異常回復", "RECOVERY"],
+    "comment": ["comment", "description", "備考", "説明", "COMMENT"]
+  }
+}

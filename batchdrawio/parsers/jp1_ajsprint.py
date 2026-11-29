@@ -1,0 +1,313 @@
+"""Parser for JP1/AJS3 `ajsprint -a` unit definition text."""
+
+from __future__ import annotations
+
+import re
+from pathlib import Path
+from typing import Optional
+
+from batchdrawio.encoding_utils import read_text_safe
+from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, NodeType
+
+_UNIT_RE = re.compile(r"^unit\s*=\s*([^,;{\s]+)")
+_TY_RE = re.compile(r"^ty\s*=\s*([^;\s]+)\s*;")
+_CM_RE = re.compile(r'^cm\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
+_TE_RE = re.compile(r'^te\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
+_SC_RE = re.compile(r'^sc\s*=\s*"((?:[^"\\]|\\.)*)"\s*;')
+_EX_RE = re.compile(r'^ex\s*=\s*"([^"]*)"\s*;')
+_ST_RE = re.compile(r"^st\s*=\s*([^;]+);")
+_SD_RE = re.compile(r"^sd\s*=\s*([^;]+);")
+_EL_RE = re.compile(
+    r"^el\s*=\s*([^,\s]+)\s*,\s*([^,\s]+)\s*,\s*([+-]?\d+)(?:[,\s]+|(?=[+-]))([+-]?\d+)\s*;"
+)
+_AR_RE = re.compile(r"^ar\s*=\s*\(\s*f\s*=\s*([^,\s]+)\s*,\s*t\s*=\s*([^,\)\s]+)(?:\s*,\s*([^)\s]+))?\s*\)\s*;")
+_EUN_RE = re.compile(r"^eun\s*=\s*([^;\s]+)\s*;")
+_NCR_RE = re.compile(r"^ncr\s*=\s*([^;\s]+)\s*;")
+
+
+def map_jp1_ty(ty_code: str) -> NodeType:
+    """Map JP1 `ty=` unit type code to Unified IR NodeType."""
+    code = ty_code.strip().lower()
+    if code in {"g", "mg"}:
+        return NodeType.GROUP
+    if code in {"n", "rm"}:
+        return NodeType.NET
+    if code in {"rc", "jdj", "orj", "evwj", "flwj", "lfwj", "ntwj", "tmwj", "evsj", "nc"}:
+        return NodeType.CONDITION
+    if code.startswith("r") and code not in {"rm", "rc"}:
+        # rn (recovery net), rj (recovery unix job), rp/rpj (recovery pc job), rflwj, etc.
+        return NodeType.RECOVERY
+    return NodeType.JOB
+
+
+def _strip_comments(text: str) -> str:
+    """Remove /* ... */ block comments and # full-line comments outside quotes."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_quote = False
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_quote = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+        else:
+            out.append(ch)
+            i += 1
+    cleaned_lines = []
+    for line in "".join(out).splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            continue
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def _unescape_jp1_str(val: str) -> str:
+    return val.replace('\\"', '"').replace("\\\\", "\\")
+
+
+def _iter_statements(text: str):
+    """Yield individual JP1 statements, '{', and '}' outside double-quoted strings."""
+    buf: list[str] = []
+    in_quote = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+            i += 1
+            continue
+
+        if ch == '"':
+            in_quote = True
+            buf.append(ch)
+        elif ch in "{};":
+            if ch == ";":
+                buf.append(";")
+                stmt = "".join(buf).strip()
+                buf.clear()
+                if stmt and stmt != ";":
+                    yield stmt
+            else:
+                stmt = "".join(buf).strip()
+                buf.clear()
+                if stmt:
+                    yield stmt
+                yield ch
+        elif ch in "\r\n":
+            buf.append(" ")
+        else:
+            buf.append(ch)
+        i += 1
+
+    tail = "".join(buf).strip()
+    if tail:
+        yield tail
+
+
+def parse_jp1_ajsprint(text: str) -> JobGraph:
+    """Parse JP1/AJS3 `ajsprint -a` text into a JobGraph."""
+    graph = JobGraph(source_system="jp1")
+    cleaned = _strip_comments(text)
+
+    stack: list[JobNode] = []
+    pending_unit_name: Optional[str] = None
+    # (parent_id, child_name) -> (grid_x, grid_y, ty_code)
+    el_map: dict[tuple[str, str], tuple[int, int, str]] = {}
+    # (parent_id, src_name, dst_name, rel_kind)
+    raw_ars: list[tuple[str, str, str, str]] = []
+    # (unit_id, target_ref, ref_kind) where ref_kind in {"eun", "ncr"}
+    cross_refs: list[tuple[str, str, str]] = []
+
+    def push_unit(unit_name: str) -> None:
+        parent_id = stack[-1].id if stack else None
+        full_id = f"{parent_id}/{unit_name}" if parent_id else f"/{unit_name}"
+        node = JobNode(
+            id=full_id,
+            name=unit_name,
+            node_type=NodeType.JOB,
+            parent_id=parent_id,
+            metadata={"jp1_path": full_id},
+        )
+        graph.add_node(node)
+        stack.append(node)
+
+    for stmt in _iter_statements(cleaned):
+        line = stmt.strip()
+        if not line:
+            continue
+
+        m_unit = _UNIT_RE.match(line)
+        if m_unit:
+            pending_unit_name = m_unit.group(1)
+            continue
+
+        if line == "{":
+            if pending_unit_name is not None:
+                push_unit(pending_unit_name)
+                pending_unit_name = None
+            continue
+
+        if line == "}":
+            if stack:
+                stack.pop()
+            continue
+
+        if not stack:
+            continue
+
+        cur = stack[-1]
+
+        if m := _TY_RE.match(line):
+            ty_code = m.group(1)
+            cur.node_type = map_jp1_ty(ty_code)
+            cur.metadata["jp1_ty"] = ty_code
+        elif m := _CM_RE.match(line):
+            cur.metadata["comment"] = _unescape_jp1_str(m.group(1))
+        elif m := _TE_RE.match(line):
+            cur.metadata["command"] = _unescape_jp1_str(m.group(1))
+        elif m := _SC_RE.match(line):
+            cur.metadata.setdefault("command", _unescape_jp1_str(m.group(1)))
+        elif m := _EX_RE.match(line):
+            cur.metadata["host"] = m.group(1)
+        elif m := _ST_RE.match(line):
+            cur.metadata["schedule"] = m.group(1).strip()
+        elif m := _SD_RE.match(line):
+            cur.metadata["schedule_date"] = m.group(1).strip()
+        elif m := _EL_RE.match(line):
+            child_name, child_ty, gx, gy = m.group(1), m.group(2), int(m.group(3)), int(m.group(4))
+            el_map[(cur.id, child_name)] = (gx, gy, child_ty)
+        elif m := _AR_RE.match(line):
+            src_name, dst_name = m.group(1), m.group(2)
+            rel_kind = (m.group(3) or "seq").strip().lower()
+            raw_ars.append((cur.id, src_name, dst_name, rel_kind))
+        elif m := _EUN_RE.match(line):
+            cross_refs.append((cur.id, m.group(1).strip(), "eun"))
+        elif m := _NCR_RE.match(line):
+            cross_refs.append((cur.id, m.group(1).strip(), "ncr"))
+
+    # Pass 2a: Apply `el=` GUI coordinates and fallback nodes if declared in `el=` without `unit=` block
+    for (parent_id, child_name), (gx, gy, child_ty) in el_map.items():
+        child_id = f"{parent_id}/{child_name}"
+        if child_id in graph.nodes:
+            node = graph.nodes[child_id]
+            node.grid_x = gx
+            node.grid_y = gy
+            if "jp1_ty" not in node.metadata:
+                node.node_type = map_jp1_ty(child_ty)
+                node.metadata["jp1_ty"] = child_ty
+        else:
+            graph.add_node(
+                JobNode(
+                    id=child_id,
+                    name=child_name,
+                    node_type=map_jp1_ty(child_ty),
+                    parent_id=parent_id,
+                    grid_x=gx,
+                    grid_y=gy,
+                    metadata={"jp1_ty": child_ty, "jp1_path": child_id, "declared_only_in_el": True},
+                )
+            )
+
+    # Pass 2b: Resolve `ar=` edges
+    for parent_id, src_name, dst_name, rel_kind in raw_ars:
+        src_id = f"{parent_id}/{src_name}"
+        dst_id = f"{parent_id}/{dst_name}"
+        for missing_id, missing_name in ((src_id, src_name), (dst_id, dst_name)):
+            if missing_id not in graph.nodes:
+                graph.add_node(
+                    JobNode(
+                        id=missing_id,
+                        name=missing_name,
+                        node_type=NodeType.EXTERNAL,
+                        parent_id=parent_id,
+                        metadata={"unresolved_ar_ref": True},
+                    )
+                )
+        dst_node = graph.nodes[dst_id]
+        if dst_node.node_type == NodeType.RECOVERY:
+            edge_type = EdgeType.RECOVERY
+            label = "異常時" if rel_kind in {"con", "c"} else ""
+        elif rel_kind in {"con", "c"}:
+            edge_type = EdgeType.CONDITIONAL
+            label = "条件"
+        else:
+            edge_type = EdgeType.NORMAL
+            label = ""
+        graph.add_edge(JobEdge(source_id=src_id, target_id=dst_id, edge_type=edge_type, label=label))
+
+    # Pass 2c: Resolve `eun=` (wait condition) and `ncr=` (jobnet connector) cross-net links
+    def resolve_target_path(ref_path: str) -> str:
+        norm = ref_path if ref_path.startswith("/") else f"/{ref_path}"
+        if norm in graph.nodes:
+            return norm
+        # Try suffix match
+        for nid in graph.nodes:
+            if nid.endswith(norm) or nid.endswith(f"/{ref_path.lstrip('/')}"):
+                return nid
+        ext_id = f"EXT:{norm}"
+        if ext_id not in graph.nodes:
+            graph.add_node(
+                JobNode(
+                    id=ext_id,
+                    name=norm.split("/")[-1] or norm,
+                    node_type=NodeType.EXTERNAL,
+                    parent_id=None,
+                    metadata={"external_path": norm},
+                )
+            )
+        return ext_id
+
+    for unit_id, target_ref, ref_kind in cross_refs:
+        target_id = resolve_target_path(target_ref)
+        if ref_kind == "eun":
+            # unit waits for target_id -> target_id precedes unit_id
+            graph.add_edge(
+                JobEdge(
+                    source_id=target_id,
+                    target_id=unit_id,
+                    edge_type=EdgeType.CROSS_NET,
+                    label="待ち合わせ(eun)",
+                )
+            )
+        else:
+            # connector links unit_id -> target_id
+            graph.add_edge(
+                JobEdge(
+                    source_id=unit_id,
+                    target_id=target_id,
+                    edge_type=EdgeType.CROSS_NET,
+                    label="コネクタ(ncr)",
+                )
+            )
+
+    return graph
+
+
+def parse_jp1_file(path: str | Path, encoding: str = "auto") -> JobGraph:
+    """Read and parse a JP1 `ajsprint -a` text file."""
+    text = read_text_safe(path, encoding=encoding)
+    return parse_jp1_ajsprint(text)

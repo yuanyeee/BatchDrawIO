@@ -1,0 +1,838 @@
+/* BatchDrawIO Local Web UI Controller */
+
+(() => {
+  let AUTH_TOKEN = "";
+  if (location.hash.startsWith("#token=")) {
+    AUTH_TOKEN = decodeURIComponent(location.hash.slice("#token=".length));
+    sessionStorage.setItem("batchdrawio_token", AUTH_TOKEN);
+    history.replaceState(null, "", location.pathname + location.search);
+  } else {
+    AUTH_TOKEN = sessionStorage.getItem("batchdrawio_token") || "";
+  }
+
+  let HAS_TKINTER = false;
+  let CURRENT_OUT_DIR = "";
+  let CURRENT_VIEW = { mode: "l1", netId: null };
+  let CURRENT_NODE_ID = null;
+  let CURRENT_TREE_FILTER = "all";
+  let EXPANDED_NETS = new Set();
+  let VIEWER = null;
+
+  const $ = (sel) => document.querySelector(sel);
+  const $$ = (sel) => Array.from(document.querySelectorAll(sel));
+
+  async function apiFetch(url, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {}, {
+      "X-BatchDrawIO-Token": AUTH_TOKEN,
+    });
+    if (opts.body && !(opts.body instanceof FormData) && !headers["Content-Type"]) {
+      headers["Content-Type"] = "application/json";
+    }
+    const resp = await fetch(url, Object.assign({}, opts, { headers }));
+    const ctype = resp.headers.get("Content-Type") || "";
+    const data = ctype.includes("application/json") ? await resp.json() : await resp.text();
+    if (!resp.ok) {
+      throw new Error(data?.error || `HTTP ${resp.status}`);
+    }
+    return data;
+  }
+
+  function downloadUrl(rawUrl) {
+    const sep = rawUrl.includes("?") ? "&" : "?";
+    return `${rawUrl}${sep}token=${encodeURIComponent(AUTH_TOKEN)}`;
+  }
+
+  function switchTab(tabName) {
+    $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
+    $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
+    if (tabName === "explorer") {
+      setTimeout(() => VIEWER && VIEWER.fitToView(), 50);
+    }
+    if (tabName === "da") {
+      refreshDaPreview();
+    }
+  }
+
+  function updateLoadedBadge(summary) {
+    const badge = $("#loadedBadge");
+    if (!summary) {
+      badge.textContent = "データ未読込";
+      badge.className = "badge badge-muted";
+      return;
+    }
+    const nets = summary.nodes_by_type?.net || 0;
+    const jobs = (summary.nodes_by_type?.job || 0) + (summary.nodes_by_type?.condition || 0) + (summary.nodes_by_type?.recovery || 0);
+    badge.textContent = `${summary.source_label || summary.source_system} (${nets} Nets / ${jobs} Jobs)`;
+    badge.className = "badge badge-ok";
+    $("#goExplorerBtn").disabled = false;
+  }
+
+  function readFileAsBase64(file) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const res = String(reader.result || "");
+        resolve(res.includes(",") ? res.split(",", 2)[1] : res);
+      };
+      reader.onerror = () => reject(reader.error);
+      reader.readAsDataURL(file);
+    });
+  }
+
+  async function uploadBrowserFile(file, targetInputSel) {
+    const b64 = await readFileAsBase64(file);
+    const res = await apiFetch("/api/upload", {
+      method: "POST",
+      body: JSON.stringify({ filename: file.name, content_base64: b64 }),
+    });
+    $(targetInputSel).value = res.path;
+    if (targetInputSel === "#inputPrimaryPath" && getSelectedSource() === "jp1-da") {
+      await refreshSheets();
+    }
+  }
+
+  function setupDropzone(zoneSel, fileInputSel, targetInputSel) {
+    const zone = $(zoneSel);
+    const fileInput = $(fileInputSel);
+    zone.addEventListener("dragover", (e) => { e.preventDefault(); zone.classList.add("dragover"); });
+    zone.addEventListener("dragleave", () => zone.classList.remove("dragover"));
+    zone.addEventListener("drop", async (e) => {
+      e.preventDefault();
+      zone.classList.remove("dragover");
+      const file = e.dataTransfer?.files?.[0];
+      if (file) await uploadBrowserFile(file, targetInputSel);
+    });
+    fileInput.addEventListener("change", async () => {
+      const file = fileInput.files?.[0];
+      if (file) await uploadBrowserFile(file, targetInputSel);
+    });
+  }
+
+  function getSelectedSource() {
+    return document.querySelector('input[name="convSource"]:checked')?.value || "aauto";
+  }
+
+  function updateSourceFields() {
+    const src = getSelectedSource();
+    $("#jobsInputGroup").style.display = src === "aauto" ? "block" : "none";
+    $("#mappingBtnGroup").style.display = src === "aauto" ? "block" : "none";
+    $("#daSheetGroup").style.display = src === "jp1-da" ? "block" : "none";
+    const lbl = $("#primaryInputLabel");
+    if (src === "aauto") lbl.textContent = "ネットワークマスターCSV（または統合CSV）";
+    else if (src === "jp1") lbl.textContent = "JP1 ajsprint 出力テキスト (.ajs / .txt)";
+    else lbl.textContent = "JP1-DA Excelテンプレート (.xlsx / .xlsm / .csv)";
+  }
+
+  async function refreshSheets() {
+    const path = $("#inputPrimaryPath").value.trim();
+    if (!path) return;
+    try {
+      const res = await apiFetch("/api/csv-headers", {
+        method: "POST",
+        body: JSON.stringify({ path, encoding: $("#convEncoding").value }),
+      });
+      if (res.kind === "xlsx") {
+        const sel = $("#convSheet");
+        sel.innerHTML = '<option value="">先頭シート（自動）</option>';
+        for (const s of res.sheets || []) {
+          const opt = document.createElement("option");
+          opt.value = s;
+          opt.textContent = s;
+          sel.appendChild(opt);
+        }
+      }
+    } catch (err) {
+      alert("シート一覧の取得に失敗しました: " + err.message);
+    }
+  }
+
+  async function loadSample(sampleName, goExplorer = false) {
+    try {
+      const res = await apiFetch("/api/load-sample", {
+        method: "POST",
+        body: JSON.stringify({ sample: sampleName }),
+      });
+      updateLoadedBadge(res.summary);
+      if (res.sample_paths) {
+        const src = res.sample_paths.source;
+        const radio = document.querySelector(`input[name="convSource"][value="${src}"]`);
+        if (radio) radio.checked = true;
+        updateSourceFields();
+        $("#inputPrimaryPath").value = res.sample_paths.input || "";
+        $("#inputJobsPath").value = res.sample_paths.jobs || "";
+      }
+      await refreshExplorerData();
+      if (goExplorer) switchTab("explorer");
+    } catch (err) {
+      alert("サンプル読込エラー: " + err.message);
+    }
+  }
+
+  async function runConvert() {
+    const source = getSelectedSource();
+    const input = $("#inputPrimaryPath").value.trim();
+    if (!input) {
+      alert("入力ファイルを選択またはパスを指定してください。");
+      return;
+    }
+    const payload = {
+      source,
+      input,
+      jobs: $("#inputJobsPath").value.trim() || null,
+      sheet: $("#convSheet").value || null,
+      mapping: $("#inputMappingPath").value.trim() || null,
+      out: $("#convOutDir").value.trim() || "",
+      encoding: $("#convEncoding").value,
+      emit_drawio: $("#chkDrawio").checked,
+      emit_mermaid: $("#chkMermaid").checked,
+      emit_da: $("#chkDa").checked,
+      emit_ledger: $("#chkLedger").checked,
+      emit_ir: $("#chkIr").checked,
+      hide_recovery: $("#chkHideRecovery").checked,
+      split_by: $("#convSplitBy").value,
+      max_nodes: Number($("#convMaxNodes").value || 500),
+    };
+
+    $("#runConvertBtn").disabled = true;
+    $("#convertOutputs").innerHTML = "";
+    $("#convertLogs").textContent = "変換ジョブを開始しています...";
+
+    try {
+      const startRes = await apiFetch("/api/convert", { method: "POST", body: JSON.stringify(payload) });
+      CURRENT_OUT_DIR = startRes.out_dir;
+      const poll = setInterval(async () => {
+        try {
+          const st = await apiFetch(`/api/jobs/${startRes.job_id}`);
+          $("#convertLogs").textContent = (st.logs || []).join("\n");
+          if (st.status === "done") {
+            clearInterval(poll);
+            $("#runConvertBtn").disabled = false;
+            $("#openOutFolderBtn").disabled = false;
+            updateLoadedBadge(st.summary);
+            const outWrap = $("#convertOutputs");
+            outWrap.innerHTML = "";
+            for (const item of st.outputs || []) {
+              const a = document.createElement("a");
+              a.className = "out-pill";
+              a.href = downloadUrl(`/api/download?path=${encodeURIComponent(item.path)}`);
+              a.textContent = `[${item.kind}] ${item.name}`;
+              outWrap.appendChild(a);
+            }
+            await refreshExplorerData();
+          } else if (st.status === "error") {
+            clearInterval(poll);
+            $("#runConvertBtn").disabled = false;
+          }
+        } catch (err) {
+          clearInterval(poll);
+          $("#runConvertBtn").disabled = false;
+          $("#convertLogs").textContent += `\n[通信エラー] ${err.message}`;
+        }
+      }, 300);
+    } catch (err) {
+      $("#runConvertBtn").disabled = false;
+      $("#convertLogs").textContent = `[エラー] ${err.message}`;
+    }
+  }
+
+  // EXPLORER
+  async function refreshExplorerData() {
+    CURRENT_NODE_ID = null;
+    $("#impactMode").value = "off";
+    EXPANDED_NETS.clear();
+    await Promise.all([loadTree(), showL1()]);
+  }
+
+  async function loadTree() {
+    const q = $("#treeSearch").value.trim();
+    const flt = CURRENT_TREE_FILTER;
+    const container = $("#treeContainer");
+    try {
+      const data = await apiFetch(`/api/graph/tree?q=${encodeURIComponent(q)}&filter=${encodeURIComponent(flt)}`);
+      container.innerHTML = "";
+      if (data.mode === "search") {
+        if (!data.items.length) {
+          container.innerHTML = '<div class="empty-hint">一致する資産はありません。</div>';
+          return;
+        }
+        for (const item of data.items) {
+          container.appendChild(createNodeTreeRow(item, true));
+        }
+        return;
+      }
+
+      const netsByGroup = new Map();
+      for (const net of data.nets || []) {
+        const gid = net.group_id || "__UNGROUPED__";
+        if (!netsByGroup.has(gid)) netsByGroup.set(gid, []);
+        netsByGroup.get(gid).push(net);
+      }
+
+      const buildExpandableNet = (net) => {
+        const netWrap = document.createElement("div");
+        const nRow = document.createElement("div");
+        nRow.className = "tree-row";
+        nRow.dataset.treeId = net.id;
+        nRow.innerHTML = `<span>▶ ${escapeHtml(net.name)}</span><span class="tree-tag">${net.child_count || 0}</span>`;
+        const jobBox = document.createElement("div");
+        jobBox.className = "tree-children";
+        jobBox.style.display = "none";
+
+        nRow.addEventListener("click", async () => {
+          await showL2(net.id);
+          await selectNode(net.id);
+          if (EXPANDED_NETS.has(net.id)) {
+            EXPANDED_NETS.delete(net.id);
+            jobBox.style.display = "none";
+            nRow.querySelector("span").textContent = `▶ ${net.name}`;
+          } else {
+            EXPANDED_NETS.add(net.id);
+            nRow.querySelector("span").textContent = `▼ ${net.name}`;
+            if (!jobBox.dataset.loaded) {
+              const res = await apiFetch(`/api/graph/tree?net_id=${encodeURIComponent(net.id)}`);
+              for (const c of res.items || []) {
+                if (c.node_type === "net") jobBox.appendChild(buildExpandableNet(c));
+                else jobBox.appendChild(createNodeTreeRow(c, false));
+              }
+              jobBox.dataset.loaded = "1";
+            }
+            jobBox.style.display = "block";
+          }
+        });
+        netWrap.appendChild(nRow);
+        netWrap.appendChild(jobBox);
+        return netWrap;
+      };
+
+      const renderGroup = (grpId, grpName) => {
+        const nets = netsByGroup.get(grpId) || [];
+        if (!nets.length) return;
+        const wrap = document.createElement("div");
+        wrap.className = "tree-group";
+        const hdr = document.createElement("div");
+        hdr.className = "tree-row";
+        hdr.innerHTML = `<strong>▼ ${escapeHtml(grpName)}</strong><span class="tree-tag">${nets.length} Nets</span>`;
+        wrap.appendChild(hdr);
+        const childrenBox = document.createElement("div");
+        childrenBox.className = "tree-children";
+
+        for (const net of nets) {
+          childrenBox.appendChild(buildExpandableNet(net));
+        }
+        wrap.appendChild(childrenBox);
+        container.appendChild(wrap);
+      };
+
+      for (const g of data.groups || []) renderGroup(g.id, g.name);
+      renderGroup("__UNGROUPED__", "未分類ネット");
+    } catch (err) {
+      container.innerHTML = `<div class="empty-hint">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  function createNodeTreeRow(item, showNetHint) {
+    const row = document.createElement("div");
+    row.className = "tree-row";
+    row.dataset.treeId = item.id;
+    let tagHtml = "";
+    if (item.is_orphan) tagHtml = '<span class="tree-tag tag-orphan">孤立</span>';
+    else if (item.node_type === "recovery") tagHtml = '<span class="tree-tag tag-recovery">回復</span>';
+    else if (item.node_type === "condition") tagHtml = '<span class="tree-tag tag-condition">監視</span>';
+    else if (item.over_30b) tagHtml = '<span class="tree-tag tag-recovery">30B超</span>';
+
+    const comment = (item.metadata?.comment || "").trim();
+    const ownerName = item.owning_net_id ? item.owning_net_id.split("/").pop() : "";
+    let hintText = "";
+    if (showNetHint) {
+      if (item.node_type === "net" || !ownerName || ownerName === item.name) {
+        if (comment) hintText = comment;
+      } else {
+        hintText = ownerName;
+      }
+    }
+    row.innerHTML = `<span>• ${escapeHtml(item.name)}${hintText ? ` <small class="muted">(${escapeHtml(hintText)})</small>` : ""}</span>${tagHtml}`;
+    row.addEventListener("click", async () => {
+      if (item.node_type === "net") {
+        await showL2(item.id);
+      } else if (item.owning_net_id && item.owning_net_id !== CURRENT_VIEW.netId) {
+        await showL2(item.owning_net_id);
+      }
+      await selectNode(item.id, { center: true });
+    });
+    return row;
+  }
+
+  let CURRENT_PARENT_NET_ID = null;
+  let IS_FOCUSED_VIEW = false;
+  let LAST_IMPACT = null;
+
+  async function showL1() {
+    const data = await apiFetch("/api/graph/l1");
+    CURRENT_VIEW = { mode: "l1", netId: null };
+    CURRENT_PARENT_NET_ID = null;
+    IS_FOCUSED_VIEW = false;
+    $("#btnViewParentNet").style.display = "none";
+    $("#l2Breadcrumb").textContent = "L1 全体俯瞰マクロ図";
+    $("#btnViewL1").classList.add("btn-primary");
+    $("#btnViewL1").classList.remove("btn-outline");
+    $("#mermaidPanel").style.display = "none";
+    $("#svgViewport").style.display = "block";
+    VIEWER.renderL1(data);
+    await applyImpactIfActive();
+  }
+
+  async function showL2(netId) {
+    const hideRec = $("#expHideRecovery").checked ? "1" : "0";
+    const data = await apiFetch(`/api/graph/l2?net_id=${encodeURIComponent(netId)}&hide_recovery=${hideRec}`);
+    CURRENT_VIEW = { mode: "l2", netId };
+    CURRENT_PARENT_NET_ID = data.net.parent_net_id || null;
+    IS_FOCUSED_VIEW = false;
+    $("#btnViewParentNet").style.display = CURRENT_PARENT_NET_ID ? "inline-block" : "none";
+    const netComment = (data.net.metadata?.comment || "").trim();
+    $("#l2Breadcrumb").textContent = netComment
+      ? `L2 詳細: ${data.net.name} (${netComment})`
+      : `L2 詳細: ${data.net.name}`;
+    $("#btnViewL1").classList.remove("btn-primary");
+    $("#btnViewL1").classList.add("btn-outline");
+    $("#mermaidCodeBox").textContent = data.mermaid || "";
+    VIEWER.renderL2(data);
+    await applyImpactIfActive();
+  }
+
+  async function selectNode(nodeId, opts = {}) {
+    CURRENT_NODE_ID = nodeId;
+    $$("#treeContainer .tree-row").forEach((r) => r.classList.toggle("selected", r.dataset.treeId === nodeId));
+    const detail = await apiFetch(`/api/graph/node?id=${encodeURIComponent(nodeId)}`);
+    const body = $("#nodeDetailBody");
+    const m = detail.metadata || {};
+
+    const warnBadges = [];
+    if (detail.is_orphan) warnBadges.push('<span class="tree-tag tag-orphan">孤立ジョブ候補</span>');
+    if (detail.over_30b) warnBadges.push(`<span class="tree-tag tag-recovery">30バイト超過 (${detail.byte_len_cp932}B)</span>`);
+
+    const makeLinkList = (items) => {
+      if (!items || !items.length) return '<span class="muted">なし</span>';
+      return `<ul class="link-list">${items.map((x) => `<li><button class="btn-link jump-node-btn" data-nid="${escapeHtml(x.id)}">${escapeHtml(x.name)}</button> <span class="muted">(${x.type})</span></li>`).join("")}</ul>`;
+    };
+
+    body.innerHTML = `
+      <div><strong>${escapeHtml(detail.name)}</strong> ${warnBadges.join(" ")}</div>
+      <div class="muted">${escapeHtml(detail.id)}</div>
+      <div class="btn-group mt-8">
+        <button id="btnTraceImpactDown" class="btn btn-xs btn-primary">このジョブの下流影響を見る</button>
+        <button id="btnTraceImpactBoth" class="btn btn-xs btn-outline">前後すべて</button>
+      </div>
+      <table class="kv-table mt-12">
+        <tr><th>種別</th><td>${escapeHtml(detail.node_type)} (${escapeHtml(m.jp1_ty || "-")})</td></tr>
+        <tr><th>コマンド</th><td><code>${escapeHtml(m.command || m.trigger_cond || "-")}</code></td></tr>
+        <tr><th>ホスト</th><td>${escapeHtml(m.host || "-")}</td></tr>
+        <tr><th>スケジュール</th><td>${escapeHtml(m.schedule || "-")}</td></tr>
+        <tr><th>コメント</th><td>${escapeHtml(m.comment || "-")}</td></tr>
+      </table>
+      <div class="mt-12"><strong>先行ノード</strong>${makeLinkList(detail.predecessors)}</div>
+      <div class="mt-8"><strong>後続ノード</strong>${makeLinkList(detail.successors)}</div>
+    `;
+
+    $("#btnTraceImpactDown").addEventListener("click", () => { $("#impactMode").value = "down"; applyImpactIfActive(); });
+    $("#btnTraceImpactBoth").addEventListener("click", () => { $("#impactMode").value = "both"; applyImpactIfActive(); });
+    $$(".jump-node-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const nid = b.dataset.nid;
+        const info = await apiFetch(`/api/graph/node?id=${encodeURIComponent(nid)}`);
+        if (CURRENT_VIEW.mode === "l2" && info.owning_net_id && info.owning_net_id !== CURRENT_VIEW.netId) {
+          await showL2(info.owning_net_id);
+        }
+        await selectNode(nid, { center: true });
+      });
+    });
+
+    await applyImpactIfActive();
+    if (opts.center && !$("#chkFocusImpact").checked) {
+      VIEWER.centerOnNode(nodeId);
+    }
+  }
+
+  async function applyImpactIfActive() {
+    const dir = $("#impactMode").value;
+    const focusOn = $("#chkFocusImpact").checked;
+    if (dir === "off" || !CURRENT_NODE_ID) {
+      LAST_IMPACT = null;
+      if (IS_FOCUSED_VIEW) {
+        if (CURRENT_VIEW.mode === "l1") await showL1();
+        else if (CURRENT_VIEW.netId) await showL2(CURRENT_VIEW.netId);
+        return;
+      }
+      VIEWER.setImpact(null, CURRENT_NODE_ID);
+      return;
+    }
+    try {
+      if (focusOn) {
+        const hideRec = $("#expHideRecovery").checked ? "1" : "0";
+        const res = await apiFetch(
+          `/api/graph/focus?node_id=${encodeURIComponent(CURRENT_NODE_ID)}&direction=${dir}&mode=${CURRENT_VIEW.mode}&net_id=${encodeURIComponent(CURRENT_VIEW.netId || "")}&hide_recovery=${hideRec}`
+        );
+        IS_FOCUSED_VIEW = true;
+        LAST_IMPACT = res.impact;
+        if (res.mode === "l1" && res.l1) VIEWER.renderL1(res.l1);
+        else if (res.mode === "l2" && res.l2) VIEWER.renderL2(res.l2);
+        VIEWER.setImpact(res.impact, CURRENT_NODE_ID);
+        VIEWER.fitToView();
+        return;
+      }
+      if (IS_FOCUSED_VIEW) {
+        IS_FOCUSED_VIEW = false;
+        if (CURRENT_VIEW.mode === "l1") await showL1();
+        else if (CURRENT_VIEW.netId) await showL2(CURRENT_VIEW.netId);
+        return;
+      }
+      const imp = await apiFetch(`/api/graph/impact?node_id=${encodeURIComponent(CURRENT_NODE_ID)}&direction=${dir}`);
+      LAST_IMPACT = imp;
+      VIEWER.setImpact(imp, CURRENT_NODE_ID);
+    } catch {
+      LAST_IMPACT = null;
+      VIEWER.setImpact(null, CURRENT_NODE_ID);
+    }
+  }
+
+  // DIFF
+  let LAST_DIFF = null;
+  function buildDiffSide(prefix) {
+    const val = $(`#${prefix}Mode`).value;
+    if (val.startsWith("sample:")) return { mode: "sample", sample: val.split(":")[1] };
+    if (val === "current") return { mode: "current" };
+    return {
+      mode: "file",
+      source: $(`#${prefix}Source`).value,
+      input: $(`#${prefix}Input`).value.trim(),
+      jobs: $(`#${prefix}Jobs`).value.trim() || null,
+    };
+  }
+
+  async function runDiff() {
+    try {
+      const res = await apiFetch("/api/diff", {
+        method: "POST",
+        body: JSON.stringify({
+          old: buildDiffSide("diffOld"),
+          new: buildDiffSide("diffNew"),
+          id_map: $("#diffIdMapPath").value.trim() || null,
+        }),
+      });
+      LAST_DIFF = res;
+      $("#diffResultArea").style.display = "block";
+      const s = res.summary;
+      $("#diffKpiGrid").innerHTML = `
+        <div class="kpi-card kpi-ok"><div>一致ノード</div><div class="kpi-num">${s.matched_nodes}</div></div>
+        <div class="kpi-card"><div>追加ノード (Newのみ)</div><div class="kpi-num">${s.added_nodes_count}</div></div>
+        <div class="kpi-card ${s.removed_nodes_count ? "kpi-danger" : ""}"><div>欠落ノード (Oldのみ)</div><div class="kpi-num">${s.removed_nodes_count}</div></div>
+        <div class="kpi-card kpi-ok"><div>一致エッジ</div><div class="kpi-num">${s.matched_edges}</div></div>
+        <div class="kpi-card"><div>追加エッジ (Newのみ)</div><div class="kpi-num">${s.added_edges_count}</div></div>
+        <div class="kpi-card ${s.removed_edges_count ? "kpi-danger" : ""}"><div>欠落エッジ (Oldのみ)</div><div class="kpi-num">${s.removed_edges_count}</div></div>
+      `;
+      const dl = $("#diffDownloads");
+      dl.innerHTML = "";
+      if (res.report_files) {
+        const a1 = document.createElement("a");
+        a1.className = "out-pill";
+        a1.href = downloadUrl(res.report_files.md_download);
+        a1.textContent = "diff_report.md をダウンロード";
+        const a2 = document.createElement("a");
+        a2.className = "out-pill";
+        a2.href = downloadUrl(res.report_files.json_download);
+        a2.textContent = "diff_report.json";
+        dl.appendChild(a1);
+        dl.appendChild(a2);
+      }
+      renderDiffTable("removed_edges");
+    } catch (err) {
+      alert("Diff実行エラー: " + err.message);
+    }
+  }
+
+  function renderDiffTable(viewKey) {
+    if (!LAST_DIFF) return;
+    $$("#diffTabs button").forEach((b) => {
+      const act = b.dataset.diffview === viewKey;
+      b.classList.toggle("btn-primary", act);
+      b.classList.toggle("btn-outline", !act);
+    });
+    const wrap = $("#diffTableWrap");
+    if (viewKey.endsWith("edges")) {
+      const list = LAST_DIFF[viewKey] || [];
+      if (!list.length) {
+        wrap.innerHTML = '<div class="empty-hint">該当する差分エッジはありません。</div>';
+        return;
+      }
+      wrap.innerHTML = `<table class="data-table"><thead><tr><th>Source</th><th>Target</th><th>Type</th></tr></thead><tbody>${
+        list.map((e) => `<tr><td><code>${escapeHtml(e.source)}</code></td><td><code>${escapeHtml(e.target)}</code></td><td>${escapeHtml(e.type)}</td></tr>`).join("")
+      }</tbody></table>`;
+    } else {
+      const list = LAST_DIFF[viewKey] || [];
+      if (!list.length) {
+        wrap.innerHTML = '<div class="empty-hint">該当する差分ノードはありません。</div>';
+        return;
+      }
+      wrap.innerHTML = `<table class="data-table"><thead><tr><th>ノードID</th></tr></thead><tbody>${
+        list.map((n) => `<tr><td><code>${escapeHtml(n)}</code></td></tr>`).join("")
+      }</tbody></table>`;
+    }
+  }
+
+  // DA VALIDATOR
+  async function refreshDaPreview() {
+    const warnOnly = $("#daWarningsOnly").checked ? "1" : "0";
+    const wrap = $("#daTableWrap");
+    try {
+      const res = await apiFetch(`/api/da/preview?warnings_only=${warnOnly}`);
+      const st = res.stats;
+      $("#daKpiGrid").innerHTML = `
+        <div class="kpi-card"><div>総DAユニット数</div><div class="kpi-num">${st.total_units}</div></div>
+        <div class="kpi-card ${st.warning_rows ? "kpi-warn" : "kpi-ok"}"><div>警告あり行数</div><div class="kpi-num">${st.warning_rows}</div></div>
+        <div class="kpi-card ${st.over30b_count ? "kpi-danger" : "kpi-ok"}"><div>30バイト超過</div><div class="kpi-num">${st.over30b_count}</div></div>
+        <div class="kpi-card ${st.wait_warning_count ? "kpi-warn" : ""}"><div>待ち合わせ要確認</div><div class="kpi-num">${st.wait_warning_count}</div></div>
+      `;
+      const headers = res.headers || [];
+      const bodyRows = res.rows || [];
+      if (!bodyRows.length) {
+        wrap.innerHTML = '<div class="empty-hint">表示対象のDA行はありません。</div>';
+        return;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${bodyRows.map((r) => {
+        const hasWarn = (r[r.length - 1] || "").trim().length > 0;
+        return `<tr class="${hasWarn ? "row-warn" : ""}">${r.map((c) => `<td>${escapeHtml(c)}</td>`).join("")}</tr>`;
+      }).join("")}</tbody>`;
+      wrap.innerHTML = `<table class="data-table">${thead}${tbody}</table>`;
+    } catch (err) {
+      wrap.innerHTML = `<div class="empty-hint">${escapeHtml(err.message)}</div>`;
+    }
+  }
+
+  async function exportDaFiles() {
+    try {
+      const res = await apiFetch("/api/da/export", {
+        method: "POST",
+        body: JSON.stringify({ out_dir: $("#convOutDir").value.trim() || "" }),
+      });
+      const box = $("#daExportLinks");
+      box.innerHTML = "";
+      const a1 = document.createElement("a");
+      a1.className = "out-pill";
+      a1.href = downloadUrl(res.xlsx_download);
+      a1.textContent = "da_definitions.xlsx をダウンロード";
+      const a2 = document.createElement("a");
+      a2.className = "out-pill";
+      a2.href = downloadUrl(res.csv_download);
+      a2.textContent = "da_definitions.csv";
+      box.appendChild(a1);
+      box.appendChild(a2);
+    } catch (err) {
+      alert("DA出力エラー: " + err.message);
+    }
+  }
+
+  // COLUMN MAPPING MODAL
+  const NET_FIELDS = ["network_id", "network_name", "group", "schedule", "preceding_nets", "comment"];
+  const JOB_FIELDS = ["network_id", "job_id", "job_name", "job_type", "command", "host", "preceding_jobs", "recovery_flag", "comment"];
+
+  function populateMappingSelects(netHeaders, jobHeaders) {
+    const buildRows = (containerSel, fields, headers) => {
+      const el = $(containerSel);
+      el.innerHTML = "";
+      for (const f of fields) {
+        const lbl = document.createElement("label");
+        lbl.textContent = f;
+        const sel = document.createElement("select");
+        sel.dataset.field = f;
+        sel.innerHTML = '<option value="">（既定エイリアスを使用）</option>';
+        for (const h of headers) {
+          const opt = document.createElement("option");
+          opt.value = h;
+          opt.textContent = h;
+          sel.appendChild(opt);
+        }
+        el.appendChild(lbl);
+        el.appendChild(sel);
+      }
+    };
+    buildRows("#mapNetFields", NET_FIELDS, netHeaders);
+    buildRows("#mapJobFields", JOB_FIELDS, jobHeaders);
+  }
+
+  function escapeHtml(str) {
+    return String(str ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  async function init() {
+    VIEWER = new SvgTopologyViewer($("#topoSvg"), {
+      onSelectNode: (nid) => selectNode(nid, { center: false }),
+      onOpenNet: async (netId) => {
+        await showL2(netId);
+        await selectNode(netId);
+      },
+      onZoomChange: (s) => {
+        $("#zoomPct").textContent = Math.round(s * 100) + "%";
+      },
+    }, $("#minimapSvg"));
+
+    try {
+      const h = await apiFetch("/api/health");
+      HAS_TKINTER = Boolean(h.has_tkinter);
+      if (!HAS_TKINTER) {
+        $$(".browse-btn").forEach((b) => { b.style.display = "none"; });
+      }
+    } catch (err) {
+      $("#convertLogs").textContent = "ローカルサーバー接続エラー: " + err.message;
+    }
+
+    $$(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    $("#toggleConvertGuide").addEventListener("click", () => {
+      const body = $("#convertGuideBanner .guide-banner-body");
+      const hidden = body.style.display === "none";
+      body.style.display = hidden ? "flex" : "none";
+      $("#toggleConvertGuide").textContent = hidden ? "閉じる" : "開く";
+    });
+
+    $$('input[name="convSource"]').forEach((r) => r.addEventListener("change", updateSourceFields));
+    setupDropzone("#dropPrimary", "#filePrimary", "#inputPrimaryPath");
+    setupDropzone("#dropJobs", "#fileJobs", "#inputJobsPath");
+
+    $$(".browse-btn").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const res = await apiFetch("/api/browse", { method: "POST", body: JSON.stringify({ mode: b.dataset.mode }) });
+        if (res.path) {
+          $(`#${b.dataset.target}`).value = res.path;
+          if (b.dataset.target === "inputPrimaryPath" && getSelectedSource() === "jp1-da") await refreshSheets();
+        }
+      });
+    });
+
+    $("#refreshSheetsBtn").addEventListener("click", refreshSheets);
+    $("#quickSampleBtn").addEventListener("click", () => loadSample("aauto", true));
+    $$(".load-sample-btn").forEach((b) => b.addEventListener("click", () => loadSample(b.dataset.sample, false)));
+    $$(".load-sample-go").forEach((b) => b.addEventListener("click", () => loadSample(b.dataset.sample, true)));
+
+    $("#runConvertBtn").addEventListener("click", runConvert);
+    $("#goExplorerBtn").addEventListener("click", () => switchTab("explorer"));
+    $("#openOutFolderBtn").addEventListener("click", async () => {
+      if (CURRENT_OUT_DIR) await apiFetch("/api/open-folder", { method: "POST", body: JSON.stringify({ path: CURRENT_OUT_DIR }) });
+    });
+
+    // Explorer controls
+    let searchTimer = null;
+    $("#treeSearch").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(loadTree, 180);
+    });
+    $$("#filterChips .chip").forEach((c) => {
+      c.addEventListener("click", () => {
+        CURRENT_TREE_FILTER = c.dataset.filter;
+        $$("#filterChips .chip").forEach((x) => x.classList.toggle("active", x === c));
+        loadTree();
+      });
+    });
+    $("#btnViewL1").addEventListener("click", showL1);
+    $("#btnViewParentNet").addEventListener("click", () => {
+      if (CURRENT_PARENT_NET_ID) showL2(CURRENT_PARENT_NET_ID);
+    });
+    $("#expHideRecovery").addEventListener("change", () => {
+      if (CURRENT_VIEW.mode === "l2" && CURRENT_VIEW.netId) showL2(CURRENT_VIEW.netId);
+    });
+    $("#impactMode").addEventListener("change", applyImpactIfActive);
+    $("#chkFocusImpact").addEventListener("change", applyImpactIfActive);
+    $("#btnFitFocus").addEventListener("click", () => {
+      if (LAST_IMPACT) {
+        const ids = [
+          LAST_IMPACT.node_id,
+          ...(LAST_IMPACT.upstream_nodes || []),
+          ...(LAST_IMPACT.downstream_nodes || []),
+          ...(LAST_IMPACT.affected_nets || []),
+        ];
+        VIEWER.fitToNodes(ids);
+      } else if (CURRENT_NODE_ID) {
+        VIEWER.centerOnNode(CURRENT_NODE_ID);
+      } else {
+        VIEWER.fitToView();
+      }
+    });
+    $("#btnZoomIn").addEventListener("click", () => VIEWER.zoomBy(1.2));
+    $("#btnZoomOut").addEventListener("click", () => VIEWER.zoomBy(0.83));
+    $("#btnZoom100").addEventListener("click", () => VIEWER.resetZoom100());
+    $("#btnZoomFit").addEventListener("click", () => VIEWER.fitToView());
+
+    document.addEventListener("keydown", (e) => {
+      if (!$("#tab-explorer").classList.contains("active")) return;
+      const tag = (e.target?.tagName || "").toUpperCase();
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "ArrowLeft") { e.preventDefault(); VIEWER.panBy(100, 0); }
+      else if (e.key === "ArrowRight") { e.preventDefault(); VIEWER.panBy(-100, 0); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); VIEWER.panBy(0, 100); }
+      else if (e.key === "ArrowDown") { e.preventDefault(); VIEWER.panBy(0, -100); }
+      else if (e.key === "+" || e.key === "=") { VIEWER.zoomBy(1.2); }
+      else if (e.key === "-") { VIEWER.zoomBy(0.83); }
+      else if (e.key === "0") { VIEWER.resetZoom100(); }
+    });
+
+    $("#btnToggleMermaid").addEventListener("click", () => {
+      const mPanel = $("#mermaidPanel");
+      const showM = mPanel.style.display === "none";
+      mPanel.style.display = showM ? "flex" : "none";
+      $("#svgViewport").style.display = showM ? "none" : "block";
+      $("#btnToggleMermaid").textContent = showM ? "SVG図表示" : "Mermaid表示";
+    });
+    $("#copyMermaidBtn").addEventListener("click", async () => {
+      await navigator.clipboard.writeText($("#mermaidCodeBox").textContent || "");
+      $("#copyMermaidBtn").textContent = "コピーしました";
+      setTimeout(() => { $("#copyMermaidBtn").textContent = "クリップボードへコピー"; }, 1500);
+    });
+
+    // Diff controls
+    $("#diffOldMode").addEventListener("change", () => { $("#diffOldFileBox").style.display = $("#diffOldMode").value === "file" ? "block" : "none"; });
+    $("#diffNewMode").addEventListener("change", () => { $("#diffNewFileBox").style.display = $("#diffNewMode").value === "file" ? "block" : "none"; });
+    $("#fileDiffMap").addEventListener("change", async () => {
+      const f = $("#fileDiffMap").files?.[0];
+      if (f) await uploadBrowserFile(f, "#diffIdMapPath");
+    });
+    $("#runDiffBtn").addEventListener("click", runDiff);
+    $$("#diffTabs button").forEach((b) => b.addEventListener("click", () => renderDiffTable(b.dataset.diffview)));
+
+    // DA controls
+    $("#daWarningsOnly").addEventListener("change", refreshDaPreview);
+    $("#refreshDaBtn").addEventListener("click", refreshDaPreview);
+    $("#exportDaBtn").addEventListener("click", exportDaFiles);
+
+    // Mapping Modal
+    $("#openMappingModalBtn").addEventListener("click", () => {
+      populateMappingSelects([], []);
+      $("#mappingModal").style.display = "flex";
+    });
+    $("#closeMappingModal").addEventListener("click", () => { $("#mappingModal").style.display = "none"; });
+    $("#scanCsvHeadersBtn").addEventListener("click", async () => {
+      const p1 = $("#inputPrimaryPath").value.trim();
+      const p2 = $("#inputJobsPath").value.trim() || p1;
+      if (!p1) { alert("先にCSVファイルを指定してください。"); return; }
+      try {
+        const r1 = await apiFetch("/api/csv-headers", { method: "POST", body: JSON.stringify({ path: p1, encoding: $("#convEncoding").value }) });
+        const r2 = p2 === p1 ? r1 : await apiFetch("/api/csv-headers", { method: "POST", body: JSON.stringify({ path: p2, encoding: $("#convEncoding").value }) });
+        populateMappingSelects(r1.headers || [], r2.headers || []);
+        $("#csvScanStatus").textContent = `読取完了 (Net: ${(r1.headers || []).length}列 / Job: ${(r2.headers || []).length}列)`;
+      } catch (err) {
+        $("#csvScanStatus").textContent = "エラー: " + err.message;
+      }
+    });
+    $("#saveMappingBtn").addEventListener("click", async () => {
+      const mapping = { networks: {}, jobs: {} };
+      $$("#mapNetFields select").forEach((s) => { if (s.value) mapping.networks[s.dataset.field] = [s.value]; });
+      $$("#mapJobFields select").forEach((s) => { if (s.value) mapping.jobs[s.dataset.field] = [s.value]; });
+      const res = await apiFetch("/api/save-mapping", { method: "POST", body: JSON.stringify({ mapping }) });
+      $("#inputMappingPath").value = res.path;
+      $("#mappingModal").style.display = "none";
+    });
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

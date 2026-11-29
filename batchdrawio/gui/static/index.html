@@ -1,0 +1,461 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BatchDrawIO - ジョブ資産可視化・移行支援ツール</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-logo">BatchDrawIO</span>
+      <span class="brand-sub">A-AUTO / JP1 可視化・移行支援GUI</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab-btn active" data-tab="convert">1. 変換・一括出力</button>
+      <button class="tab-btn" data-tab="explorer">2. トポロジー探索</button>
+      <button class="tab-btn" data-tab="diff">3. 新旧Diff検証</button>
+      <button class="tab-btn" data-tab="da">4. JP1 DA検証</button>
+      <button class="tab-btn" data-tab="guide">5. 使い方・ガイド</button>
+    </nav>
+    <div class="status-area">
+      <span id="loadedBadge" class="badge badge-muted">データ未読込</span>
+      <button id="quickSampleBtn" class="btn btn-sm btn-outline" title="同梱サンプルを即座に読み込みます">サンプルで試す</button>
+    </div>
+  </header>
+
+  <main class="main-container">
+    <!-- TAB 1: CONVERT -->
+    <section id="tab-convert" class="tab-panel active">
+      <div class="guide-banner" id="convertGuideBanner">
+        <div class="guide-banner-head">
+          <strong>はじめての方へ（3ステップで図面・Excelを一括生成）</strong>
+          <button class="btn-link" id="toggleConvertGuide">閉じる</button>
+        </div>
+        <div class="guide-banner-body">
+          <span><strong>Step 1:</strong> 入力形式を選びファイルをドロップ</span>
+          <span>➔</span>
+          <span><strong>Step 2:</strong> 出力したい形式（draw.io / Mermaid / JP1 DA Excel / 台帳CSV）を選択</span>
+          <span>➔</span>
+          <span><strong>Step 3:</strong> 「変換を実行」を押してダウンロードまたは探索画面で確認</span>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2 class="card-title">Step 1. 入力データの指定</h2>
+          <div class="form-group">
+            <label>入力ソース種別</label>
+            <div class="radio-group" id="sourceRadios">
+              <label class="radio-pill"><input type="radio" name="convSource" value="aauto" checked /> A-AUTO マスターCSV</label>
+              <label class="radio-pill"><input type="radio" name="convSource" value="jp1" /> JP1 ajsprint (.ajs/.txt)</label>
+              <label class="radio-pill"><input type="radio" name="convSource" value="jp1-da" /> JP1-DA Excel (.xlsx/.xlsm/.csv)</label>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label id="primaryInputLabel">ネットワークマスターCSV（または統合CSV）</label>
+            <div class="dropzone" id="dropPrimary">
+              <p>ここにファイルをドラッグ＆ドロップ、または <label class="file-pick-label">ファイルを選択<input type="file" id="filePrimary" hidden /></label></p>
+              <div class="path-row">
+                <input type="text" id="inputPrimaryPath" placeholder="サーバー上のファイルパス、または上記から選択" />
+                <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="inputPrimaryPath" data-mode="file">参照</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="form-group" id="jobsInputGroup">
+            <label>ジョブマスターCSV（ネットワークCSVと分離している場合）</label>
+            <div class="dropzone" id="dropJobs">
+              <p>ジョブCSVをドラッグ＆ドロップ、または <label class="file-pick-label">ファイルを選択<input type="file" id="fileJobs" hidden /></label></p>
+              <div class="path-row">
+                <input type="text" id="inputJobsPath" placeholder="（任意）ジョブマスターCSVパス" />
+                <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="inputJobsPath" data-mode="file">参照</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="row-2">
+            <div class="form-group">
+              <label>文字コード</label>
+              <select id="convEncoding">
+                <option value="auto" selected>自動判定（UTF-8 / Shift-JIS CP932）</option>
+                <option value="cp932">Shift-JIS (CP932) 固定</option>
+                <option value="utf-8">UTF-8 固定</option>
+              </select>
+            </div>
+            <div class="form-group" id="daSheetGroup" style="display:none;">
+              <label>Excelシート名（JP1-DA用）</label>
+              <div class="path-row">
+                <select id="convSheet"><option value="">先頭シート（自動）</option></select>
+                <button type="button" id="refreshSheetsBtn" class="btn btn-sm btn-outline">読込</button>
+              </div>
+            </div>
+            <div class="form-group" id="mappingBtnGroup">
+              <label>A-AUTO カラムマッピング</label>
+              <div class="path-row">
+                <input type="text" id="inputMappingPath" placeholder="内蔵デフォルト（英語・日本語対応）" />
+                <button type="button" id="openMappingModalBtn" class="btn btn-sm btn-outline">列名調整</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sample-bar">
+            <span>手元にデータが無い場合:</span>
+            <button type="button" class="btn btn-xs btn-outline load-sample-btn" data-sample="aauto">A-AUTO サンプル</button>
+            <button type="button" class="btn btn-xs btn-outline load-sample-btn" data-sample="jp1">JP1 ajsprint サンプル</button>
+            <button type="button" class="btn btn-xs btn-outline load-sample-btn" data-sample="jp1-da">JP1-DA Excel サンプル</button>
+            <button type="button" class="btn btn-xs btn-outline load-sample-btn" data-sample="demo-1200">1,200ジョブ大規模デモ</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2 class="card-title">Step 2. 出力形式とオプション</h2>
+          <div class="form-group">
+            <label>出力先フォルダ（空欄時は一時ワークフォルダへ自動生成）</label>
+            <div class="path-row">
+              <input type="text" id="convOutDir" placeholder="例: D:\Work\BatchOut" />
+              <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="convOutDir" data-mode="dir">フォルダ選択</button>
+            </div>
+          </div>
+
+          <div class="checkbox-grid">
+            <label class="chk-card">
+              <input type="checkbox" id="chkDrawio" checked />
+              <div>
+                <strong>draw.io XML (.drawio)</strong>
+                <small>L1マクロ＋L2詳細図（Drive共有・二次編集向け）</small>
+              </div>
+            </label>
+            <label class="chk-card">
+              <input type="checkbox" id="chkMermaid" checked />
+              <div>
+                <strong>Mermaid + AI可読Markdown</strong>
+                <small>INDEX.md + 分割Mermaid + 詳細表（Git/Wiki/AI向け）</small>
+              </div>
+            </label>
+            <label class="chk-card">
+              <input type="checkbox" id="chkDa" checked />
+              <div>
+                <strong>JP1/AJS3 - DA 投入用Excel</strong>
+                <small>da_definitions.xlsx/.csv（30B超過チェック付き）</small>
+              </div>
+            </label>
+            <label class="chk-card">
+              <input type="checkbox" id="chkLedger" checked />
+              <div>
+                <strong>Google Sheets / Excel台帳</strong>
+                <small>ledger.csv（utf-8-sig、孤立ジョブORPHAN判定付き）</small>
+              </div>
+            </label>
+            <label class="chk-card">
+              <input type="checkbox" id="chkIr" checked />
+              <div>
+                <strong>Unified IR (ir.json)</strong>
+                <small>新旧Diff・再読込・プログラム連携用の中間データ</small>
+              </div>
+            </label>
+            <label class="chk-card">
+              <input type="checkbox" id="chkHideRecovery" />
+              <div>
+                <strong>リカバリージョブを非表示</strong>
+                <small>通常業務フローのみ確認したい場合にON</small>
+              </div>
+            </label>
+          </div>
+
+          <div class="row-2">
+            <div class="form-group">
+              <label>draw.io 分割単位 <span class="hint">（1,000+ジョブはグループ別推奨）</span></label>
+              <select id="convSplitBy">
+                <option value="group" selected>グループ別（推奨・高速）</option>
+                <option value="single">単一ファイル統合（全タブ＋L1→L2リンク）</option>
+                <option value="net">ネット別（1ジョブネット1ファイル）</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Mermaid 1図あたり最大ノード数</label>
+              <input type="number" id="convMaxNodes" value="500" min="10" max="2000" />
+            </div>
+          </div>
+
+          <div class="action-bar">
+            <button id="runConvertBtn" class="btn btn-primary btn-lg">Step 3. 変換・可視化を実行</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-12">
+        <div class="card-head-row">
+          <h2 class="card-title">実行ログ・生成結果</h2>
+          <div class="btn-group">
+            <button id="openOutFolderBtn" class="btn btn-sm btn-outline" disabled>出力フォルダを開く</button>
+            <button id="goExplorerBtn" class="btn btn-sm btn-primary" disabled>トポロジー探索へ進む ➔</button>
+          </div>
+        </div>
+        <div id="convertLogs" class="log-box">待機中... 入力ファイルを指定して「変換・可視化を実行」を押してください。</div>
+        <div id="convertOutputs" class="output-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: EXPLORER -->
+    <section id="tab-explorer" class="tab-panel">
+      <div class="explorer-layout">
+        <aside class="pane pane-left">
+          <div class="pane-header">
+            <strong>資産ツリー &amp; 検索</strong>
+          </div>
+          <div class="search-box">
+            <input type="text" id="treeSearch" placeholder="ID / 名称 / コマンド / ホスト検索..." />
+          </div>
+          <div class="filter-chips" id="filterChips">
+            <button class="chip active" data-filter="all">すべて</button>
+            <button class="chip" data-filter="orphan">孤立</button>
+            <button class="chip" data-filter="recovery">異常回復</button>
+            <button class="chip" data-filter="condition">監視/条件</button>
+            <button class="chip" data-filter="external">外部参照</button>
+            <button class="chip" data-filter="warn30b">30B超過</button>
+          </div>
+          <div id="treeContainer" class="tree-container">
+            <div class="empty-hint">「1. 変換」または右上の「サンプルで試す」からデータを読み込んでください。</div>
+          </div>
+        </aside>
+
+        <section class="pane pane-center">
+          <div class="viewer-toolbar">
+            <div class="btn-group">
+              <button id="btnViewL1" class="btn btn-sm btn-primary">L1 全体俯瞰</button>
+              <button id="btnViewParentNet" class="btn btn-sm btn-outline" style="display:none;">↑ 親ネットへ</button>
+              <span id="l2Breadcrumb" class="breadcrumb">L1 マクロ表示</span>
+            </div>
+            <div class="btn-group">
+              <label class="inline-chk"><input type="checkbox" id="expHideRecovery" /> リカバリー非表示</label>
+              <select id="impactMode" class="select-sm" title="選択中ジョブの依存影響をハイライト">
+                <option value="off">影響範囲: OFF</option>
+                <option value="up">上流のみ（先行前提）</option>
+                <option value="down">下流のみ（障害波及）</option>
+                <option value="both">前後すべて</option>
+              </select>
+              <label class="inline-chk" title="影響範囲ハイライト中の関連ノードだけ大きく再配置します"><input type="checkbox" id="chkFocusImpact" /> 関連のみ抽出</label>
+              <button id="btnFitFocus" class="btn btn-sm btn-outline" title="選択中または影響範囲のノードへズーム移動">対象へFit</button>
+              <button id="btnZoomOut" class="btn btn-sm btn-outline">-</button>
+              <span id="zoomPct" class="zoom-pct">100%</span>
+              <button id="btnZoomIn" class="btn btn-sm btn-outline">+</button>
+              <button id="btnZoom100" class="btn btn-sm btn-outline">100%</button>
+              <button id="btnZoomFit" class="btn btn-sm btn-outline">全体Fit</button>
+              <button id="btnToggleMermaid" class="btn btn-sm btn-outline">Mermaid表示</button>
+            </div>
+          </div>
+
+          <div id="svgViewport" class="svg-viewport">
+            <svg id="topoSvg" class="topo-svg"></svg>
+            <div class="minimap-box" title="クリックまたはドラッグで表示位置を移動">
+              <svg id="minimapSvg" class="minimap-svg"></svg>
+            </div>
+            <div class="svg-legend">
+              <span class="leg-item"><i class="dot dot-net"></i>Net/Jobnet</span>
+              <span class="leg-item"><i class="dot dot-job"></i>Job</span>
+              <span class="leg-item"><i class="dot dot-rec"></i>Recovery</span>
+              <span class="leg-item"><i class="dot dot-cond"></i>監視/判定</span>
+              <span class="leg-item"><i class="dot dot-ext"></i>外部参照</span>
+              <span class="leg-tip">※ どこでもドラッグ移動 / 矢印キー移動 / ホイール拡大縮小 / ダブルクリックで詳細</span>
+            </div>
+          </div>
+
+          <div id="mermaidPanel" class="mermaid-panel" style="display:none;">
+            <div class="mermaid-head">
+              <strong>AI可読 Mermaid コード（現在のL2ジョブネット）</strong>
+              <button id="copyMermaidBtn" class="btn btn-sm btn-primary">クリップボードへコピー</button>
+            </div>
+            <pre id="mermaidCodeBox" class="code-box"></pre>
+          </div>
+        </section>
+
+        <aside class="pane pane-right">
+          <div class="pane-header">
+            <strong>ノード詳細 &amp; 影響分析</strong>
+          </div>
+          <div id="nodeDetailBody" class="detail-body">
+            <div class="empty-hint">図または左のツリーからジョブ／ジョブネットを選択すると詳細が表示されます。</div>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- TAB 3: MIGRATION DIFF -->
+    <section id="tab-diff" class="tab-panel">
+      <div class="card">
+        <h2 class="card-title">新旧トポロジーDiff検証（A-AUTO ⇔ JP1）</h2>
+        <div class="grid-2">
+          <div class="subcard">
+            <h3>Old側（移行元）</h3>
+            <select id="diffOldMode">
+              <option value="sample:aauto" selected>サンプル: A-AUTO CSV</option>
+              <option value="current">現在GUIに読込中のデータ</option>
+              <option value="file">ローカルファイル / アップロード</option>
+            </select>
+            <div id="diffOldFileBox" class="mt-8" style="display:none;">
+              <select id="diffOldSource">
+                <option value="ir">Unified IR (ir.json)</option>
+                <option value="aauto">A-AUTO CSV</option>
+                <option value="jp1">JP1 ajsprint</option>
+                <option value="jp1-da">JP1-DA Excel</option>
+              </select>
+              <input type="text" id="diffOldInput" class="mt-8" placeholder="Old側ファイルパス" />
+              <input type="text" id="diffOldJobs" class="mt-8" placeholder="（A-AUTO時）ジョブCSVパス" />
+            </div>
+          </div>
+
+          <div class="subcard">
+            <h3>New側（移行先）</h3>
+            <select id="diffNewMode">
+              <option value="sample:jp1" selected>サンプル: JP1 ajsprint</option>
+              <option value="sample:jp1-da">サンプル: JP1-DA Excel</option>
+              <option value="current">現在GUIに読込中のデータ</option>
+              <option value="file">ローカルファイル / アップロード</option>
+            </select>
+            <div id="diffNewFileBox" class="mt-8" style="display:none;">
+              <select id="diffNewSource">
+                <option value="ir">Unified IR (ir.json)</option>
+                <option value="jp1">JP1 ajsprint</option>
+                <option value="jp1-da">JP1-DA Excel</option>
+                <option value="aauto">A-AUTO CSV</option>
+              </select>
+              <input type="text" id="diffNewInput" class="mt-8" placeholder="New側ファイルパス" />
+              <input type="text" id="diffNewJobs" class="mt-8" placeholder="（A-AUTO時）ジョブCSVパス" />
+            </div>
+          </div>
+        </div>
+
+        <div class="row-2 mt-12">
+          <div class="form-group">
+            <label>（任意）新旧ID対照CSV (old_id,new_id)</label>
+            <div class="path-row">
+              <input type="text" id="diffIdMapPath" placeholder="未指定時は末尾ユニット名ベースで自動照合" />
+              <label class="btn btn-sm btn-outline file-pick-btn">選択<input type="file" id="fileDiffMap" hidden /></label>
+            </div>
+          </div>
+          <div class="form-group flex-end">
+            <button id="runDiffBtn" class="btn btn-primary">新旧トポロジーDiffを実行</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="diffResultArea" class="mt-12" style="display:none;">
+        <div class="kpi-grid" id="diffKpiGrid"></div>
+        <div class="card mt-12">
+          <div class="card-head-row">
+            <div class="btn-group" id="diffTabs">
+              <button class="btn btn-sm btn-primary" data-diffview="removed_edges">欠落エッジ (Oldのみ)</button>
+              <button class="btn btn-sm btn-outline" data-diffview="added_edges">追加エッジ (Newのみ)</button>
+              <button class="btn btn-sm btn-outline" data-diffview="removed_nodes">欠落ノード</button>
+              <button class="btn btn-sm btn-outline" data-diffview="added_nodes">追加ノード</button>
+            </div>
+            <div class="btn-group" id="diffDownloads"></div>
+          </div>
+          <div id="diffTableWrap" class="table-wrap mt-8"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: JP1 DA VALIDATOR -->
+    <section id="tab-da" class="tab-panel">
+      <div class="card">
+        <div class="card-head-row">
+          <div>
+            <h2 class="card-title">JP1/AJS3 - Definition Assistant (DA) プレビュー &amp; 事前検証</h2>
+            <p class="muted">現在読込中の資産からDA投入用シートを生成し、30バイト超過・待ち合わせ条件等を事前検査します。</p>
+          </div>
+          <div class="btn-group">
+            <label class="inline-chk"><input type="checkbox" id="daWarningsOnly" /> 警告行のみ表示</label>
+            <button id="refreshDaBtn" class="btn btn-sm btn-outline">再読込</button>
+            <button id="exportDaBtn" class="btn btn-sm btn-primary">DA用Excel (.xlsx) を出力</button>
+          </div>
+        </div>
+
+        <div class="kpi-grid mt-12" id="daKpiGrid"></div>
+        <div id="daExportLinks" class="output-list mt-8"></div>
+
+        <div class="table-wrap mt-12" id="daTableWrap">
+          <div class="empty-hint">データを読み込むとDA定義プレビューが表示されます。</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 5: BUILT-IN GUIDE -->
+    <section id="tab-guide" class="tab-panel">
+      <div class="card">
+        <h2 class="card-title">BatchDrawIO 使い方・運用ガイド（アプリ内蔵版）</h2>
+        <p class="muted">外部ネットワークや追加インストールは一切不要です。社内PC上だけで安全に解析・作図・DA連携が行えます。</p>
+
+        <div class="sample-launch-box mt-12">
+          <h3>まずはサンプルデータで動きを体験する（ワンクリック）</h3>
+          <p>クリックするとサンプルを読み込み、そのまま「2. トポロジー探索」へ移動します。</p>
+          <div class="btn-group mt-8">
+            <button class="btn btn-primary load-sample-go" data-sample="aauto">A-AUTO CSVサンプルを試す</button>
+            <button class="btn btn-outline load-sample-go" data-sample="jp1">JP1 ajsprintサンプルを試す</button>
+            <button class="btn btn-outline load-sample-go" data-sample="jp1-da">JP1-DA Excelサンプルを試す</button>
+            <button class="btn btn-outline load-sample-go" data-sample="demo-1200">1,200ジョブ大規模デモを試す</button>
+          </div>
+        </div>
+
+        <div class="grid-2 mt-12">
+          <div class="subcard">
+            <h3>用途別クイック手順</h3>
+            <ol class="guide-list">
+              <li><strong>A-AUTO資産の棚卸し・可視化:</strong><br>「1. 変換」でネットワークCSVとジョブCSVを指定（項目名が異なる場合は「列名調整」から割当）。`draw.io`（グループ別推奨）＋`ledger.csv`（Google Sheets用）を出力し、`ORPHAN`（孤立ジョブ）を棚卸しします。</li>
+              <li><strong>JP1実機 (`ajsprint`) の可視化・履歴監査:</strong><br>JP1で <code>ajsprint -a &gt; prod.ajs</code> を取得して読み込むと、GUI画面（View）の配置座標を保ったまま `.drawio` と AI可読Mermaid（`INDEX.md` + `l2/*.md`）を生成します。</li>
+              <li><strong>障害時の影響範囲調査:</strong><br>「2. トポロジー探索」で任意のジョブを選択し、ツールバーの「影響範囲」を<strong>下流のみ</strong>または<strong>前後すべて</strong>に切り替えると、波及経路が即座にハイライトされます。</li>
+              <li><strong>A-AUTO ➔ JP1 移行Diff検証:</strong><br>「3. 新旧Diff検証」で移行元A-AUTOと移行先JP1を指定すると、先行・後行関係の欠落エッジを機械的に検出できます。</li>
+            </ol>
+          </div>
+
+          <div class="subcard">
+            <h3>JP1/AJS3 - DA（Excel）設定・投入時の重要ルール</h3>
+            <ul class="guide-list">
+              <li><strong>用語の向きに注意:</strong><br><code>インポート (F1)</code> ＝ JP1実機 ➔ Excel取込<br><code>エクスポート (F4)</code> ＝ Excel編集 ➔ JP1実機へ一括登録</li>
+              <li><strong>公式テンプレート破損防止（厳守）:</strong><br>出力された <code>da_definitions.xlsx</code> の内容を公式 <code>.xlsm</code> テンプレートへ移す際は、<strong>必ず「値のみ貼り付け」</strong>を使用してください。公式側の列削除・挿入・書式変更は禁止です。</li>
+              <li><strong>ユニット名30バイト制限 &amp; 待ち合わせ:</strong><br>「4. JP1 DA検証」タブで赤色表示される <code>30B超過</code> や <code>PREWAITUSE=yes要確認</code> を事前に解消してから `F4` 投入してください。</li>
+              <li><strong>環境設定ファイル (<code>ajs2da.conf</code>):</strong><br><code>USERCHECKLEVEL</code>（権限チェック）、<code>AJS-USERNAME</code>（初期ユーザー名）、<code>AJS-SET-SERVERHOST</code> 等を設定後、テンプレートを開き直すと反映されます。</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MODAL: A-AUTO COLUMN MAPPING -->
+  <div id="mappingModal" class="modal" style="display:none;">
+    <div class="modal-dialog">
+      <div class="modal-head">
+        <h3>A-AUTO CSV カラムマッピング調整</h3>
+        <button id="closeMappingModal" class="btn btn-sm btn-outline">×</button>
+      </div>
+      <div class="modal-body">
+        <p class="muted">指定したCSVの1行目ヘッダを読み取り、BatchDrawIOの各項目に対応する列名を割り当てます。</p>
+        <div class="btn-group mt-8">
+          <button id="scanCsvHeadersBtn" class="btn btn-sm btn-primary">CSVヘッダを読み取る</button>
+          <span id="csvScanStatus" class="muted"></span>
+        </div>
+        <div class="grid-2 mt-12">
+          <div>
+            <h4>ネットワークCSV項目</h4>
+            <div id="mapNetFields" class="map-grid"></div>
+          </div>
+          <div>
+            <h4>ジョブCSV項目</h4>
+            <div id="mapJobFields" class="map-grid"></div>
+          </div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button id="saveMappingBtn" class="btn btn-primary">この割当を保存して適用</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="svg_viewer.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

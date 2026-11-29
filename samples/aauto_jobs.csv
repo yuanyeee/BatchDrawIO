@@ -1,0 +1,11 @@
+ネットワークID,ジョブID,ジョブ名,種別,実行コマンド,実行ホスト,先行ジョブ,トリガ種別,トリガ条件,リカバリフラグ,備考
+NET_DAILY_SALES,WATCH_POS,POSファイル監視,FILE,D:\recv\pos_sales.csv,SV_SALES01,,FILE,到着待ち,0,店舗POSデータ受信待機
+NET_DAILY_SALES,IMPORT_POS,POSデータ取込,JOB,C:\batch\import_pos.bat,SV_SALES01,WATCH_POS,,,0,
+NET_DAILY_SALES,CALC_SALES,日次売上集計,JOB,C:\batch\calc_sales.bat,SV_SALES01,IMPORT_POS,,,0,
+NET_DAILY_SALES,REC_NOTIFY,異常時運用通知,RECOVERY,C:\batch\notify_error.bat,SV_OPS01,CALC_SALES,,,1,異常終了時のみ実行
+NET_NIGHT_ACCT,CHECK_CLOSE,締め状態判定,CONDITION,C:\batch\check_close.bat,SV_ACCT01,NET_DAILY_SALES/CALC_SALES,,,0,売上集計完了待ち
+NET_NIGHT_ACCT,CREATE_SLIP,会計仕訳作成,JOB,C:\batch\create_slip.bat,SV_ACCT01,CHECK_CLOSE,,,0,
+NET_NIGHT_ACCT,EXPORT_ERP,ERP連携出力,JOB,C:\batch\export_erp.bat,SV_ACCT01,CREATE_SLIP,,,0,
+NET_NIGHT_ACCT,ORPHAN_AUDIT,旧監査集計,JOB,C:\batch\legacy_audit.bat,SV_ACCT01,,,,0,孤立ジョブ候補
+NET_MONTH_RPT,GEN_PDF,月次帳票PDF生成,JOB,C:\batch\gen_pdf.bat,SV_RPT01,NET_NIGHT_ACCT/EXPORT_ERP;EXT_HOST/BANK_CLOSE,,,0,外部データ連携含む
+NET_MONTH_RPT,SEND_MAIL,帳票メール配信,JOB,C:\batch\send_mail.bat,SV_RPT01,GEN_PDF,,,0,

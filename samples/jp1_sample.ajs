@@ -1,0 +1,108 @@
+/* JP1/AJS3 ajsprint -a サンプル定義（複数グループ・複数ジョブネット・リカバリ・待ち合わせ・コネクタ含む） */
+unit=GRP_SALES,0000,jp1admin,;
+{
+    ty=g;
+    cm="販売管理業務グループ";
+
+    unit=NET_DAILY_SALES,0000,jp1admin,;
+    {
+        ty=n;
+        cm="日次売上集計ジョブネット";
+        st=1,18:00;
+        el=WATCH_POS,flwj,+80+48;
+        el=IMPORT_POS,pj,+240+48;
+        el=CALC_SALES,pj,+400+48;
+        el=REC_NOTIFY,rp,+400+144;
+        el=CONN_ACCT,nc,+560+48;
+
+        ar=(f=WATCH_POS,t=IMPORT_POS,seq);
+        ar=(f=IMPORT_POS,t=CALC_SALES,seq);
+        ar=(f=CALC_SALES,t=REC_NOTIFY,con);
+        ar=(f=CALC_SALES,t=CONN_ACCT,seq);
+
+        unit=WATCH_POS,0000,jp1admin,;
+        {
+            ty=flwj;
+            cm="POS売上ファイル到着監視";
+            te="D:\\recv\\pos_sales.csv";
+            ex="SV_SALES01";
+        }
+        unit=IMPORT_POS,0000,jp1admin,;
+        {
+            ty=pj;
+            cm="POSデータ取込";
+            te="C:\\batch\\import_pos.bat";
+            ex="SV_SALES01";
+        }
+        unit=CALC_SALES,0000,jp1admin,;
+        {
+            ty=pj;
+            cm="日次売上集計";
+            te="C:\\batch\\calc_sales.bat";
+            ex="SV_SALES01";
+        }
+        unit=REC_NOTIFY,0000,jp1admin,;
+        {
+            ty=rp;
+            cm="異常終了時運用アラート通知";
+            te="C:\\batch\\notify_error.bat";
+            ex="SV_OPS01";
+        }
+        unit=CONN_ACCT,0000,jp1admin,;
+        {
+            ty=nc;
+            cm="会計連携ジョブネットコネクタ";
+            ncr=/GRP_ACCT/NET_NIGHT_ACCT;
+        }
+    }
+}
+
+unit=GRP_ACCT,0000,jp1admin,;
+{
+    ty=g;
+    cm="経理・会計業務グループ";
+
+    unit=NET_NIGHT_ACCT,0000,jp1admin,;
+    {
+        ty=n;
+        cm="夜間会計仕訳処理";
+        st=1,22:00;
+        eun=/GRP_SALES/NET_DAILY_SALES;
+        el=CHECK_CLOSE,jdj,+80+48;
+        el=CREATE_SLIP,pj,+240+48;
+        el=EXPORT_ERP,pj,+400+48;
+        el=ORPHAN_AUDIT,pj,+80+160;
+
+        ar=(f=CHECK_CLOSE,t=CREATE_SLIP,seq);
+        ar=(f=CREATE_SLIP,t=EXPORT_ERP,seq);
+
+        unit=CHECK_CLOSE,0000,jp1admin,;
+        {
+            ty=jdj;
+            cm="締め状態判定";
+            te="C:\\batch\\check_close.bat";
+            ex="SV_ACCT01";
+        }
+        unit=CREATE_SLIP,0000,jp1admin,;
+        {
+            ty=pj;
+            cm="会計仕訳データ作成";
+            te="C:\\batch\\create_slip.bat";
+            ex="SV_ACCT01";
+        }
+        unit=EXPORT_ERP,0000,jp1admin,;
+        {
+            ty=pj;
+            cm="ERP連携ファイル出力";
+            te="C:\\batch\\export_erp.bat";
+            ex="SV_ACCT01";
+        }
+        unit=ORPHAN_AUDIT,0000,jp1admin,;
+        {
+            ty=pj;
+            cm="棚卸し対象候補（孤立ジョブ）";
+            te="C:\\batch\\legacy_audit.bat";
+            ex="SV_ACCT01";
+        }
+    }
+}
