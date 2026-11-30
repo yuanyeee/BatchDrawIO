@@ -85,6 +85,65 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
             st_a, _, _ = self._req("GET", asset, token=None)
             self.assertEqual(st_a, 200)
 
+    def test_nested_view_payload_and_scoping(self) -> None:
+        self._json("POST", "/api/load-sample", {"sample": "jp1"})
+        full = self._json("GET", "/api/graph/nested?hide_recovery=0")
+        self.assertIsNone(full["root"])
+        self.assertEqual({c["node_type"] for c in full["containers"]}, {"group", "net"})
+        self.assertEqual(len(full["nodes"]), 9)  # every job/condition/recovery is drawn
+        self.assertEqual(len(full["edges"]), 8)
+        for e in full["edges"]:
+            self.assertGreaterEqual(len(e["points"]), 2)
+        self.assertIn("subgraph", full["mermaid"])
+
+        hidden = self._json("GET", "/api/graph/nested?hide_recovery=1")
+        self.assertNotIn("/GRP_SALES/NET_DAILY_SALES/REC_NOTIFY", {n["id"] for n in hidden["nodes"]})
+
+        grp = urllib.parse.quote("/GRP_SALES", safe="")
+        scoped = self._json("GET", f"/api/graph/nested?root_id={grp}")
+        self.assertEqual(scoped["root"]["id"], "/GRP_SALES")
+        ids = {n["id"] for n in scoped["nodes"]} | {c["id"] for c in scoped["containers"]}
+        self.assertTrue(all(i.startswith("/GRP_SALES") for i in ids))
+        self.assertIn("(範囲外)", scoped["mermaid"])  # cross-group dependency kept in Mermaid
+
+        st, _, _ = self._req("GET", "/api/graph/nested?root_id=NOPE")
+        self.assertEqual(st, 404)
+
+    def test_impact_follows_net_level_dependencies_and_nested_focus(self) -> None:
+        # A-AUTO links nets (NET_NIGHT_ACCT -> NET_MONTH_RPT), not jobs: a job must inherit them.
+        self._json("POST", "/api/load-sample", {"sample": "aauto"})
+        send = urllib.parse.quote("NET_MONTH_RPT/SEND_MAIL", safe="")
+        up = self._json("GET", f"/api/graph/impact?node_id={send}&direction=up")
+        self.assertIn("NET_NIGHT_ACCT", up["upstream_nets"])
+        self.assertIn("NET_DAILY_SALES", up["upstream_nets"])  # transitively, via NET_NIGHT_ACCT
+        self.assertIn("EXT:EXT_BANK_DATA", up["upstream_nodes"])
+        self.assertIn("NET_NIGHT_ACCT/ORPHAN_AUDIT", up["upstream_nodes"])  # reaching a net reaches its jobs
+        self.assertNotIn("NET_MONTH_RPT/SEND_MAIL", up["upstream_nodes"])
+
+        calc = urllib.parse.quote("NET_DAILY_SALES/CALC_SALES", safe="")
+        down = self._json("GET", f"/api/graph/impact?node_id={calc}&direction=down")
+        self.assertIn("NET_MONTH_RPT", down["downstream_nets"])
+        self.assertIn("NET_MONTH_RPT/SEND_MAIL", down["downstream_nodes"])
+        self.assertNotIn("NET_DAILY_SALES/WATCH_POS", down["downstream_nodes"])  # its own predecessor
+
+        # L2 shows the net's own predecessor (left) and successor (right) nets, wired to the net frame
+        l2 = self._json("GET", "/api/graph/l2?net_id=NET_NIGHT_ACCT&hide_recovery=0")
+        nbr_x = {n["id"]: n["x"] for n in l2["external_nodes"]}
+        self.assertLess(nbr_x["NET_DAILY_SALES"], l2["net"]["x"])
+        self.assertGreater(nbr_x["NET_MONTH_RPT"], l2["net"]["x"] + l2["net"]["width"])
+        pairs = {(e["source_id"], e["target_id"]) for e in l2["edges"]}
+        self.assertIn(("NET_DAILY_SALES", "NET_NIGHT_ACCT"), pairs)
+        self.assertIn(("NET_NIGHT_ACCT", "NET_MONTH_RPT"), pairs)
+
+        gen = urllib.parse.quote("NET_MONTH_RPT/GEN_PDF", safe="")
+        focus = self._json("GET", f"/api/graph/focus?node_id={gen}&direction=up&mode=nested")
+        self.assertEqual(focus["mode"], "nested")
+        drawn = {n["id"] for n in focus["nested"]["nodes"]}
+        containers = {c["id"] for c in focus["nested"]["containers"]}
+        self.assertIn("NET_NIGHT_ACCT", containers)
+        self.assertIn("NET_MONTH_RPT/GEN_PDF", drawn)
+        self.assertNotIn("NET_MONTH_RPT/SEND_MAIL", drawn)  # downstream sibling is filtered out
+
     def test_sample_load_tree_impact_and_1200_scale(self) -> None:
         # Load JP1 sample and check L1 / L2 / tree / impact
         res = self._json("POST", "/api/load-sample", {"sample": "jp1"})

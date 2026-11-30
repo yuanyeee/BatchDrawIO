@@ -299,8 +299,8 @@
         jobBox.style.display = "none";
 
         nRow.addEventListener("click", async () => {
-          await showL2(net.id);
-          await selectNode(net.id);
+          if (!isInNestedView(net.id)) await showL2(net.id);
+          await selectNode(net.id, { center: isInNestedView(net.id) });
           if (EXPANDED_NETS.has(net.id)) {
             EXPANDED_NETS.delete(net.id);
             jobBox.style.display = "none";
@@ -373,7 +373,9 @@
     }
     row.innerHTML = `<span>• ${escapeHtml(item.name)}${hintText ? ` <small class="muted">(${escapeHtml(hintText)})</small>` : ""}</span>${tagHtml}`;
     row.addEventListener("click", async () => {
-      if (item.node_type === "net") {
+      if (isInNestedView(item.id)) {
+        // already drawn in the nested view: just select and center
+      } else if (item.node_type === "net") {
         await showL2(item.id);
       } else if (item.owning_net_id && item.owning_net_id !== CURRENT_VIEW.netId) {
         await showL2(item.owning_net_id);
@@ -400,8 +402,7 @@
     IS_FOCUSED_VIEW = false;
     $("#btnViewParentNet").style.display = "none";
     $("#l2Breadcrumb").textContent = "L1 全体俯瞰マクロ図";
-    $("#btnViewL1").classList.add("btn-primary");
-    $("#btnViewL1").classList.remove("btn-outline");
+    setViewButtons("l1");
     $("#mermaidPanel").style.display = "none";
     $("#svgViewport").style.display = "block";
     const restoreVp = (!opts.resetZoom && SAVED_L1_VIEWPORT) ? SAVED_L1_VIEWPORT : null;
@@ -410,6 +411,50 @@
       VIEWER.centerOnNode(prevNetId);
     }
     await applyImpactIfActive();
+  }
+
+  function isInNestedView(nodeId) {
+    return CURRENT_VIEW.mode === "nested" && VIEWER.nodeBoxes.some((b) => b.id === nodeId);
+  }
+
+  function setViewButtons(mode) {
+    for (const [sel, m] of [["#btnViewL1", "l1"], ["#btnViewNested", "nested"]]) {
+      $(sel).classList.toggle("btn-primary", mode === m);
+      $(sel).classList.toggle("btn-outline", mode !== m);
+    }
+  }
+
+  async function showNested(rootId = null) {
+    const hideRec = $("#expHideRecovery").checked ? "1" : "0";
+    const hideDep = $("#expHideDeprecated")?.checked ? "1" : "0";
+    $("#l2Breadcrumb").textContent = "入れ子全体図を計算中…（大規模データでは数秒かかります）";
+    let data;
+    try {
+      data = await apiFetch(`/api/graph/nested?root_id=${encodeURIComponent(rootId || "")}&hide_recovery=${hideRec}&hide_deprecated=${hideDep}`);
+    } catch (err) {
+      $("#l2Breadcrumb").textContent = `入れ子全体図の表示に失敗しました: ${err.message || err}`;
+      return;
+    }
+    CURRENT_VIEW = { mode: "nested", netId: null, rootId: rootId || null };
+    CURRENT_PARENT_NET_ID = null;
+    IS_FOCUSED_VIEW = false;
+    $("#btnViewParentNet").style.display = "none";
+    $("#l2Breadcrumb").textContent = data.root
+      ? `入れ子全体図: ${data.root.name}（範囲外との依存は非表示・ボタンで全体へ）`
+      : "入れ子全体図（枠をダブルクリックでその範囲だけ表示）";
+    setViewButtons("nested");
+    $("#mermaidTitle").textContent = data.root
+      ? `AI可読 Mermaid コード（入れ子: ${data.root.name}）`
+      : "AI可読 Mermaid コード（入れ子: 全体 ※大規模時はグループをダブルクリックして範囲を絞ってください）";
+    $("#mermaidCodeBox").textContent = data.mermaid || "";
+    VIEWER.renderNested(data);
+    await applyImpactIfActive();
+  }
+
+  async function rerenderCurrentView() {
+    if (CURRENT_VIEW.mode === "l1") await showL1();
+    else if (CURRENT_VIEW.mode === "nested") await showNested(CURRENT_VIEW.rootId);
+    else if (CURRENT_VIEW.netId) await showL2(CURRENT_VIEW.netId);
   }
 
   async function showL2(netId) {
@@ -430,8 +475,8 @@
     $("#l2Breadcrumb").textContent = netComment
       ? `L2 詳細: ${depPrefix}${data.net.name} (${netComment})`
       : `L2 詳細: ${depPrefix}${data.net.name}`;
-    $("#btnViewL1").classList.remove("btn-primary");
-    $("#btnViewL1").classList.add("btn-outline");
+    setViewButtons("l2");
+    $("#mermaidTitle").textContent = "AI可読 Mermaid コード（現在のL2ジョブネット）";
     $("#mermaidCodeBox").textContent = data.mermaid || "";
     VIEWER.renderL2(data);
     await applyImpactIfActive();
@@ -705,8 +750,7 @@
       renderImpactSummary(null);
       if (IS_FOCUSED_VIEW) {
         IS_FOCUSED_VIEW = false;
-        if (CURRENT_VIEW.mode === "l1") await showL1();
-        else if (CURRENT_VIEW.netId) await showL2(CURRENT_VIEW.netId);
+        await rerenderCurrentView();
         return;
       }
       VIEWER.setImpact(null, CURRENT_NODE_ID);
@@ -724,14 +768,14 @@
         renderImpactSummary(res.impact);
         if (res.mode === "l1" && res.l1) VIEWER.renderL1(res.l1);
         else if (res.mode === "l2" && res.l2) VIEWER.renderL2(res.l2);
+        else if (res.mode === "nested" && res.nested) VIEWER.renderNested(res.nested);
         VIEWER.setImpact(res.impact, CURRENT_NODE_ID);
         VIEWER.fitToView();
         return;
       }
       if (IS_FOCUSED_VIEW) {
         IS_FOCUSED_VIEW = false;
-        if (CURRENT_VIEW.mode === "l1") await showL1();
-        else if (CURRENT_VIEW.netId) await showL2(CURRENT_VIEW.netId);
+        await rerenderCurrentView();
         return;
       }
       const imp = await apiFetch(`/api/graph/impact?node_id=${encodeURIComponent(CURRENT_NODE_ID)}&direction=${dir}`);
@@ -925,6 +969,7 @@
         await showL2(netId);
         await selectNode(netId);
       },
+      onOpenNested: (rootId) => showNested(rootId),
       onZoomChange: (s) => {
         $("#zoomPct").textContent = Math.round(s * 100) + "%";
       },
@@ -1001,16 +1046,16 @@
       });
     });
     $("#btnViewL1").addEventListener("click", () => showL1());
+    $("#btnViewNested").addEventListener("click", () => showNested());
     $("#btnViewParentNet").addEventListener("click", () => {
       if (CURRENT_PARENT_NET_ID) showL2(CURRENT_PARENT_NET_ID);
     });
     $("#expHideRecovery").addEventListener("change", () => {
-      if (CURRENT_VIEW.mode === "l2" && CURRENT_VIEW.netId) showL2(CURRENT_VIEW.netId);
+      if (CURRENT_VIEW.mode !== "l1") rerenderCurrentView();
     });
     $("#expHideDeprecated")?.addEventListener("change", () => {
       loadTree();
-      if (CURRENT_VIEW.mode === "l1") showL1();
-      else if (CURRENT_VIEW.netId) showL2(CURRENT_VIEW.netId);
+      rerenderCurrentView();
     });
     $("#impactMode").addEventListener("change", applyImpactIfActive);
     $("#chkFocusImpact").addEventListener("change", applyImpactIfActive);

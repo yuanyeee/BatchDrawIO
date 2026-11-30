@@ -6,6 +6,7 @@ import base64
 import csv
 import io
 import json
+import math
 import os
 import subprocess
 import sys
@@ -28,8 +29,15 @@ from batchdrawio.layout import (
 )
 from batchdrawio.parsers import parse_aauto_csv, parse_jp1_da, parse_jp1_file
 from batchdrawio.renderers import render_drawio, render_jp1_da, render_ledger_csv, render_mermaid
+from batchdrawio.renderers.drawio import compute_nested_layout
 from batchdrawio.renderers.jp1_da_exporter import build_da_rows
-from batchdrawio.renderers.mermaid import _escape_label, _format_edge, _format_node_decl, safe_mermaid_id
+from batchdrawio.renderers.mermaid import (
+    _escape_label,
+    _format_edge,
+    _format_node_decl,
+    render_nested_mermaid,
+    safe_mermaid_id,
+)
 from batchdrawio.xlsx_utils import list_xlsx_sheets
 
 
@@ -307,10 +315,14 @@ def _build_l2_payload(
     local_ids = {n.id for n in descendants}
     relevant_edges: list[JobEdge] = []
     neighbor_ids: set[str] = set()
+    upstream_ids: set[str] = set()
+    downstream_ids: set[str] = set()
     for edge in graph.edges:
         if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
             continue
-        if edge.source_id in local_ids or edge.target_id in local_ids:
+        # Net-level dependencies (A-AUTO links nets, not jobs) attach to the container itself.
+        touches_net = (edge.source_id == net.id) != (edge.target_id == net.id)
+        if edge.source_id in local_ids or edge.target_id in local_ids or touches_net:
             s_node = graph.nodes.get(edge.source_id)
             t_node = graph.nodes.get(edge.target_id)
             if hide_recovery and (
@@ -324,14 +336,24 @@ def _build_l2_payload(
             ):
                 continue
             relevant_edges.append(edge)
-            if edge.source_id not in local_ids:
+            if edge.source_id not in local_ids and edge.source_id != net.id:
                 neighbor_ids.add(edge.source_id)
-            if edge.target_id not in local_ids:
+                upstream_ids.add(edge.source_id)
+            if edge.target_id not in local_ids and edge.target_id != net.id:
                 neighbor_ids.add(edge.target_id)
+                downstream_ids.add(edge.target_id)
 
     pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=True)
     container_w = max(420, max((x + DEFAULT_NODE_WIDTH for x, _ in pos.values()), default=360) + 50)
     container_h = max(232, max((y + DEFAULT_NODE_HEIGHT for _, y in pos.values()), default=160) + 62)
+    # Upstream-only neighbors go left of the net, everything else right (same as the draw.io L2 page).
+    left_ids = sorted(upstream_ids - downstream_ids)
+    right_ids = sorted(neighbor_ids - set(left_ids))
+    # Many neighbor nets wrap into columns; arrows to them run as a bus through the column gaps.
+    col_step = DEFAULT_NODE_WIDTH + 60
+    rows = max(3, (container_h - 20) // 90, math.ceil(math.sqrt(2 * max(len(left_ids), len(right_ids), 1))))
+    left_cols = math.ceil(len(left_ids) / rows)
+    container_x = 40 + left_cols * col_step + 20 if left_ids else 40
 
     nodes_out: list[dict[str, Any]] = []
     for n in descendants:
@@ -340,7 +362,7 @@ def _build_l2_payload(
             "id": n.id,
             "name": n.name,
             "node_type": n.node_type.value,
-            "x": 40 + nx,
+            "x": container_x + nx,
             "y": 52 + ny,
             "width": DEFAULT_NODE_WIDTH,
             "height": DEFAULT_NODE_HEIGHT,
@@ -351,9 +373,18 @@ def _build_l2_payload(
     parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
     parent_net_id = parent_node.id if (parent_node and parent_node.node_type == NodeType.NET) else None
 
-    ext_x = 40 + container_w + 60
+    net_right = container_x + container_w
+    bus_y = 24  # corridor above every box
+    nbr_place: dict[str, tuple[int, int, int, str]] = {}  # id -> (x, y, column, side)
+    for idx, nid in enumerate(left_ids):
+        col, row = divmod(idx, rows)
+        nbr_place[nid] = (container_x - 20 - DEFAULT_NODE_WIDTH - col * col_step, 52 + row * 90, col, "left")
+    for idx, nid in enumerate(right_ids):
+        col, row = divmod(idx, rows)
+        nbr_place[nid] = (net_right + 60 + col * col_step, 52 + row * 90, col, "right")
+
     ext_nodes_out: list[dict[str, Any]] = []
-    for idx, nid in enumerate(sorted(neighbor_ids)):
+    for nid, (px, py, _, _) in nbr_place.items():
         n_obj = graph.nodes.get(nid)
         if not n_obj:
             continue
@@ -361,16 +392,43 @@ def _build_l2_payload(
             "id": n_obj.id,
             "name": n_obj.name,
             "node_type": NodeType.EXTERNAL.value,
-            "x": ext_x,
-            "y": 40 + idx * 90,
+            "x": px,
+            "y": py,
             "width": DEFAULT_NODE_WIDTH,
             "height": DEFAULT_NODE_HEIGHT,
             "metadata": n_obj.metadata,
         })
 
+    def bus_points(nid: str) -> list[list[int]]:
+        """Net frame -> neighbor, via the gap beside the net, the top corridor and the gap before its column."""
+        px, py, col, side = nbr_place[nid]
+        ty = py + DEFAULT_NODE_HEIGHT // 2
+        sy = 40 + 14
+        if side == "right":
+            sx, near, trunk, tx = net_right, net_right + 30, px - 30, px
+        else:
+            sx, near, trunk, tx = container_x, container_x - 10, px + DEFAULT_NODE_WIDTH + 30, px + DEFAULT_NODE_WIDTH
+        pts = [(sx, sy), (near, sy)]
+        if col > 0:
+            pts += [(near, bus_y), (trunk, bus_y)]
+        pts += [(trunk, ty), (tx, ty)]
+        out: list[list[int]] = []
+        for p in pts:  # drop repeats and collinear middles so the SVG path has no zero-length bends
+            if out and list(p) == out[-1]:
+                continue
+            if len(out) >= 2 and (out[-2][0] == out[-1][0] == p[0] or out[-2][1] == out[-1][1] == p[1]):
+                out[-1] = list(p)
+            else:
+                out.append(list(p))
+        return out
+
     edges_out = []
     for e in relevant_edges:
         ed = e.to_dict()
+        if e.source_id == net.id and e.target_id in nbr_place:
+            ed["points"] = bus_points(e.target_id)
+        elif e.target_id == net.id and e.source_id in nbr_place:
+            ed["points"] = bus_points(e.source_id)[::-1]
         ed["deprecated"] = (
             net_is_dep
             or _is_deprecated_node(graph.nodes.get(e.source_id))
@@ -394,6 +452,8 @@ def _build_l2_payload(
             mmd_lines.append(
                 f'    {safe_mermaid_id(nid)}["{_escape_label(graph.nodes[nid].name)} (External)"]:::external'
             )
+    if any(net.id in (e.source_id, e.target_id) for e in relevant_edges):
+        mmd_lines.append(f'    {safe_mermaid_id(net.id)}[["{_escape_label(net.name)}（このネット全体）"]]:::subnet')
     for e in relevant_edges:
         mmd_lines.append(_format_edge(e))
 
@@ -402,7 +462,7 @@ def _build_l2_payload(
             "id": net.id,
             "name": net.name,
             "parent_net_id": parent_net_id,
-            "x": 40,
+            "x": container_x,
             "y": 40,
             "width": container_w,
             "height": container_h,
@@ -412,6 +472,61 @@ def _build_l2_payload(
         "external_nodes": ext_nodes_out,
         "edges": edges_out,
         "mermaid": "\n".join(mmd_lines),
+    }
+
+
+def _build_nested_payload(
+    graph: JobGraph,
+    root_id: Optional[str],
+    hide_recovery: bool,
+    hide_deprecated: bool,
+    only_ids: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    layout = compute_nested_layout(
+        graph, hide_recovery=hide_recovery, hide_deprecated=hide_deprecated, root_id=root_id, only_ids=only_ids
+    )
+    containers: list[dict[str, Any]] = []
+    nodes: list[dict[str, Any]] = []
+    for b in layout["boxes"]:
+        n: JobNode = b["node"]
+        item = {
+            "id": n.id,
+            "name": n.name,
+            "node_type": n.node_type.value,
+            "parent_id": b["parent_id"],
+            "x": b["x"],
+            "y": b["y"],
+            "width": b["width"],
+            "height": b["height"],
+            "metadata": n.metadata,
+            "deprecated": b["deprecated"],
+            "child_count": b["child_count"],
+        }
+        if b["header"]:
+            item["header"] = b["header"]
+            item["depth"] = b["depth"]
+            containers.append(item)
+        else:
+            nodes.append(item)
+    edges = [
+        {
+            **r["edge"].to_dict(),
+            "points": [list(p) for p in r["points"]],
+            "deprecated": r["deprecated"],
+        }
+        for r in layout["edges"]
+    ]
+    root = graph.nodes.get(root_id) if root_id else None
+    return {
+        "root": {"id": root.id, "name": root.name, "parent_id": root.parent_id} if root else None,
+        "containers": containers,
+        "nodes": nodes,
+        "edges": edges,
+        "width": layout["width"],
+        "height": layout["height"],
+        "mermaid": render_nested_mermaid(
+            graph, root_id=root_id, hide_recovery=hide_recovery, hide_deprecated=hide_deprecated
+        ),
     }
 
 
@@ -439,56 +554,58 @@ def _compute_impact(graph: JobGraph, start_id: str, direction: str) -> dict[str,
         outgoing.setdefault(e.source_id, []).append(e)
         incoming.setdefault(e.target_id, []).append(e)
 
-    seed_ids: set[str] = {start_id}
-    if graph.nodes[start_id].node_type == NodeType.NET:
-        seed_ids.update(d.id for d in graph.get_net_descendants(start_id))
+    children: dict[str, list[str]] = {}
+    for n in graph.nodes.values():
+        if n.parent_id:
+            children.setdefault(n.parent_id, []).append(n.id)
+
+    def with_descendants(nid: str) -> list[str]:
+        out, stack, seen = [], [nid], set()
+        while stack:
+            cur = stack.pop()
+            if cur in seen:
+                continue
+            seen.add(cur)
+            out.append(cur)
+            stack.extend(children.get(cur, []))
+        return out
+
+    seed_ids: set[str] = set(with_descendants(start_id)) if graph.nodes[start_id].node_type == NodeType.NET else {start_id}
 
     up_nodes: set[str] = set()
     down_nodes: set[str] = set()
     hi_edges: list[dict[str, str]] = []
     seen_edges: set[tuple[str, str, str, str]] = set()
 
-    if direction in {"up", "both"}:
+    def walk(edges_by: dict[str, list[JobEdge]], dir_label: str, found: set[str]) -> None:
+        # A job also inherits the dependencies of every net it sits in (A-AUTO links nets, not jobs),
+        # and reaching a net means reaching all of its jobs.
         visited = set(seed_ids)
         q = deque(sorted(seed_ids))
         while q:
             cur = q.popleft()
-            for e in incoming.get(cur, []):
-                key = (e.source_id, e.target_id, e.edge_type.value, "up")
-                if key not in seen_edges:
-                    seen_edges.add(key)
-                    hi_edges.append({
-                        "source_id": e.source_id,
-                        "target_id": e.target_id,
-                        "edge_type": e.edge_type.value,
-                        "direction": "up",
-                    })
-                if e.source_id not in visited:
-                    visited.add(e.source_id)
-                    if e.source_id not in seed_ids:
-                        up_nodes.add(e.source_id)
-                    q.append(e.source_id)
+            for via in dict.fromkeys([cur, *_ancestor_nets(graph, cur)]):
+                for e in edges_by.get(via, []):
+                    key = (e.source_id, e.target_id, e.edge_type.value, dir_label)
+                    if key not in seen_edges:
+                        seen_edges.add(key)
+                        hi_edges.append({
+                            "source_id": e.source_id,
+                            "target_id": e.target_id,
+                            "edge_type": e.edge_type.value,
+                            "direction": dir_label,
+                        })
+                    nxt = e.source_id if dir_label == "up" else e.target_id
+                    for nid in with_descendants(nxt):
+                        if nid not in visited:
+                            visited.add(nid)
+                            found.add(nid)
+                            q.append(nid)
 
+    if direction in {"up", "both"}:
+        walk(incoming, "up", up_nodes)
     if direction in {"down", "both"}:
-        visited = set(seed_ids)
-        q = deque(sorted(seed_ids))
-        while q:
-            cur = q.popleft()
-            for e in outgoing.get(cur, []):
-                key = (e.source_id, e.target_id, e.edge_type.value, "down")
-                if key not in seen_edges:
-                    seen_edges.add(key)
-                    hi_edges.append({
-                        "source_id": e.source_id,
-                        "target_id": e.target_id,
-                        "edge_type": e.edge_type.value,
-                        "direction": "down",
-                    })
-                if e.target_id not in visited:
-                    visited.add(e.target_id)
-                    if e.target_id not in seed_ids:
-                        down_nodes.add(e.target_id)
-                    q.append(e.target_id)
+        walk(outgoing, "down", down_nodes)
 
     start_root_net = _resolve_root_net(graph, start_id)
 
@@ -549,6 +666,17 @@ def _build_focus_payload(
     """Build a compact re-laid-out L1 or L2 subgraph containing only impact-related nodes."""
     impact = _compute_impact(graph, node_id, direction)
     active_ids = set(impact["upstream_nodes"]) | set(impact["downstream_nodes"]) | {node_id}
+
+    if mode == "nested":
+        keep: set[str] = set()
+        for nid in active_ids:
+            cur: Optional[str] = nid
+            while cur is not None and cur in graph.nodes and cur not in keep:
+                keep.add(cur)  # the node plus every container it sits in
+                cur = graph.nodes[cur].parent_id
+        payload = _build_nested_payload(graph, None, hide_recovery, hide_deprecated, only_ids=keep)
+        payload["mermaid"] = ""  # whole-graph Mermaid is not meaningful for a filtered view
+        return {"mode": "nested", "impact": impact, "nested": payload}
 
     if mode == "l1":
         focus_roots: set[str] = set()
@@ -664,6 +792,8 @@ def _build_focus_payload(
             continue
         if (edge.source_id in local_ids and edge.target_id in active_or_nets) or (
             edge.target_id in local_ids and edge.source_id in active_or_nets
+        ) or (edge.source_id == net.id and edge.target_id in active_ids) or (
+            edge.target_id == net.id and edge.source_id in active_ids
         ):
             if hide_deprecated and not net_is_dep and (
                 (edge.source_id not in local_ids and _is_deprecated_node(graph.nodes.get(edge.source_id)))
@@ -671,9 +801,9 @@ def _build_focus_payload(
             ):
                 continue
             relevant_edges.append(edge)
-            if edge.source_id not in local_ids:
+            if edge.source_id not in local_ids and edge.source_id != net.id:
                 neighbor_ids.add(edge.source_id)
-            if edge.target_id not in local_ids:
+            if edge.target_id not in local_ids and edge.target_id != net.id:
                 neighbor_ids.add(edge.target_id)
 
     pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=False)
@@ -898,7 +1028,7 @@ def handle_api(
 
                     outputs: list[dict[str, str]] = []
                     hide_rec = bool(body.get("hide_recovery", False))
-                    split_by = str(body.get("split_by") or "single")
+                    split_by = str(body.get("split_by") or "nested")
                     max_nodes = int(body.get("max_nodes") or 500)
 
                     if body.get("emit_drawio", True):
@@ -1079,6 +1209,25 @@ def handle_api(
             if cached is not None:
                 return _json_resp(200, cached)
             payload = _build_l2_payload(graph, net_id, hide_recovery=hide_rec, hide_deprecated=hide_dep)
+            with state.lock:
+                state.l2_cache[cache_key] = payload
+            return _json_resp(200, payload)
+
+        if method == "GET" and path == "/api/graph/nested":
+            graph, _ = state.get_graph()
+            if graph is None:
+                return _json_resp(400, {"error": "グラフが読み込まれていません"})
+            root_id = query.get("root_id", [""])[0] or None
+            if root_id is not None and root_id not in graph.nodes:
+                return _json_resp(404, {"error": f"ノードが見つかりません: {root_id}"})
+            hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
+            hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
+            cache_key = (f"__nested__:{root_id or ''}", hide_rec, hide_dep)
+            with state.lock:
+                cached = state.l2_cache.get(cache_key)
+            if cached is not None:
+                return _json_resp(200, cached)
+            payload = _build_nested_payload(graph, root_id, hide_rec, hide_dep)
             with state.lock:
                 state.l2_cache[cache_key] = payload
             return _json_resp(200, payload)

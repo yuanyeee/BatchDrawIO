@@ -137,10 +137,10 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
         graph = parse_jp1_file(SAMPLES_DIR / "jp1_sample.ajs")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            # 0) default split_by is single
+            # 0) default split_by is nested (one page, whole hierarchy)
             default_files = render_drawio(graph, tmp_path / "default")
             self.assertEqual(len(default_files), 1)
-            self.assertEqual(default_files[0].name, "all_in_one.drawio")
+            self.assertEqual(default_files[0].name, "nested_overview.drawio")
 
             # 1) single mode with page links
             single_files = render_drawio(graph, tmp_path / "s", split_by="single", hide_recovery=False)
@@ -220,6 +220,33 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             # hide_recovery drops recovery jobs and their edges
             hidden = render_drawio(graphs["jp1"], tmp_path / "hid", split_by="nested", hide_recovery=True)[0]
             self.assertNotIn("REC_NOTIFY", hidden.read_text(encoding="utf-8"))
+
+    def test_mermaid_nested_per_group(self) -> None:
+        graph = parse_aauto_csv(SAMPLES_DIR / "aauto_networks.csv", SAMPLES_DIR / "aauto_jobs.csv")
+        with tempfile.TemporaryDirectory() as tmp:
+            files = render_mermaid(graph, Path(tmp), hide_recovery=True)
+            nested = {k: v for k, v in files.items() if k.startswith("nested:")}
+            self.assertEqual(len(nested), len(graph.get_groups()))
+            for path in nested.values():
+                md = path.read_text(encoding="utf-8")
+                self.assertIn("```mermaid", md)
+                self.assertEqual(md.count("subgraph"), md.count("    end"))
+                self.assertNotIn("REC_NOTIFY", md)
+            self.assertIn("nested/", files["index"].read_text(encoding="utf-8"))
+
+        # A net inside a group becomes a subgraph nested in the group's subgraph
+        from batchdrawio.renderers.mermaid import render_nested_mermaid, safe_mermaid_id
+
+        code = render_nested_mermaid(graph)
+        grp_line = next(i for i, l in enumerate(code.splitlines()) if "subgraph" in l and "販売管理" in l)
+        net_line = code.splitlines()[grp_line + 1]
+        self.assertIn(f"subgraph {safe_mermaid_id('NET_DAILY_SALES')}", net_line)
+
+        # Oversized diagrams carry a warning instead of silently failing to render
+        with tempfile.TemporaryDirectory() as tmp:
+            generate_synthetic_demo(tmp, nets=40, jobs_per_net=30)
+            big = parse_aauto_csv(Path(tmp) / "demo_networks.csv", Path(tmp) / "demo_jobs.csv")
+        self.assertTrue(render_nested_mermaid(big).startswith("%% 注意"))
 
     def test_ir_roundtrip_ledger_and_diff(self) -> None:
         g_old = parse_aauto_csv(SAMPLES_DIR / "aauto_networks.csv", SAMPLES_DIR / "aauto_jobs.csv")
@@ -416,15 +443,17 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
                     return (x + px, y + py, w, h)
                 return (x, y, w, h)
 
-            header_rects: list[tuple[int, int, int, int]] = []
+            header_rects: dict[str, tuple[int, int, int, int]] = {}
             node_rects: dict[str, tuple[int, int, int, int]] = {}
+            container_rects: dict[str, tuple[int, int, int, int]] = {}
             for cid in boxes:
                 ar = abs_rect(cid)
                 st = styles[cid]
                 if st.startswith("swimlane;"):
                     m_sz = re.search(r"startSize=(\d+)", st)
                     hs = int(m_sz.group(1)) if m_sz else 30
-                    header_rects.append((ar[0], ar[1], ar[2], hs))
+                    header_rects[cid] = (ar[0], ar[1], ar[2], hs)
+                    container_rects[cid] = ar
                 else:
                     node_rects[cid] = ar
 
@@ -454,8 +483,9 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
                 enx = float(re.search(r"entryX=([0-9.]+)", st).group(1))
                 eny = float(re.search(r"entryY=([0-9.]+)", st).group(1))
 
-                sr = node_rects[src]
-                tr = node_rects[tgt]
+                # Net-level dependencies attach to the net's container frame.
+                sr = node_rects.get(src) or container_rects[src]
+                tr = node_rects.get(tgt) or container_rects[tgt]
                 p0 = (round(sr[0] + sr[2] * ex), round(sr[1] + sr[3] * ey))
                 pn = (round(tr[0] + tr[2] * enx), round(tr[1] + tr[3] * eny))
                 pts = [p0]
@@ -465,7 +495,12 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
                         pts.append((int(float(mp.attrib["x"])), int(float(mp.attrib["y"]))))
                 pts.append(pn)
 
-                obstacles = [r for nid, r in node_rects.items() if nid not in (src, tgt)] + header_rects
+                ends = {src, tgt}
+                # Boxes inside a container endpoint are behind the edge's end, not in its way.
+                inside = {cid for cid in node_rects if parents.get(cid) in ends}
+                obstacles = [r for nid, r in node_rects.items() if nid not in ends | inside] + [
+                    r for cid, r in header_rects.items() if cid not in ends
+                ]
                 for i in range(len(pts) - 1):
                     x1, y1 = pts[i]
                     x2, y2 = pts[i + 1]

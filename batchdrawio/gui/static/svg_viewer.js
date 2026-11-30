@@ -520,7 +520,7 @@ class SvgTopologyViewer {
     cg.appendChild(ct);
     containersLayer.appendChild(cg);
 
-    const posMap = {};
+    const posMap = { [net.id]: net };  // net-level dependencies attach to the container frame
     const allNodes = [...(data.nodes || []), ...(data.external_nodes || [])];
     for (const n of allNodes) {
       posMap[n.id] = n;
@@ -578,10 +578,107 @@ class SvgTopologyViewer {
       const s = posMap[e.source_id];
       const t = posMap[e.target_id];
       if (!s || !t) continue;
-      this._drawEdge(s, t, e, allNodes, detourState, topFloorY, edgesLayer);
+      if (e.points && e.points.length >= 2) this._appendEdgePath(e.points, s, t, e, edgesLayer);
+      else this._drawEdge(s, t, e, allNodes, detourState, topFloorY, edgesLayer);
     }
 
     this.contentBounds = { width: maxX + 60, height: maxY + 60 };
+    this._renderMinimap();
+    this.fitToView();
+    this._applyHighlightClasses();
+  }
+
+  // Whole hierarchy as nested boxes; coordinates and edge routes come precomputed from the server.
+  renderNested(data) {
+    this.rootG.innerHTML = "";
+    const containersLayer = this._el("g");
+    const edgesLayer = this._el("g");
+    const nodesLayer = this._el("g");
+    this.rootG.appendChild(containersLayer);
+    this.rootG.appendChild(edgesLayer);
+    this.rootG.appendChild(nodesLayer);
+
+    const containers = [...(data.containers || [])].sort((a, b) => a.depth - b.depth);
+    for (const c of containers) {
+      const isNet = c.node_type === "net";
+      const dep = Boolean(c.deprecated);
+      const stroke = dep ? "#6b7280" : (isNet ? "#9673a6" : "#4a6fa5");
+      const g = this._el("g", { "data-node-id": c.id, style: "cursor:pointer" });
+      g.appendChild(this._el("rect", {
+        class: "node-box", "data-orig-stroke": stroke,
+        x: c.x, y: c.y, width: c.width, height: c.height, rx: 6,
+        fill: dep ? "#f3f4f6" : (isNet ? "#faf7fc" : "#f8fafc"),
+        stroke, "stroke-width": 1.5, "stroke-dasharray": dep ? "6,3" : null,
+      }));
+      g.appendChild(this._el("rect", {
+        x: c.x, y: c.y, width: c.width, height: 28, rx: 6,
+        fill: dep ? "#d1d5db" : (isNet ? "#e1d5e7" : "#dbeafe"), stroke, "stroke-width": 1,
+      }));
+      const cmt = (c.metadata?.comment || "").trim();
+      const t = this._el("text", { x: c.x + 10, y: c.y + 18, "font-weight": "700", "font-size": 12, fill: dep ? "#374151" : "#1e3a8a" });
+      t.textContent = cmt ? `${c.name} (${cmt})` : c.name;
+      g.appendChild(t);
+      const titleEl = this._el("title");
+      titleEl.textContent = [c.name, cmt, "ダブルクリックでこの範囲だけ表示"].filter(Boolean).join("\n");
+      g.appendChild(titleEl);
+      g.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.justDragged) return;
+        if (this.cb.onSelectNode) this.cb.onSelectNode(c.id);
+      });
+      g.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        if (this.justDragged) return;
+        if (this.cb.onOpenNested) this.cb.onOpenNested(c.id);
+      });
+      containersLayer.appendChild(g);
+    }
+
+    const posMap = {};
+    for (const c of containers) posMap[c.id] = c;
+    for (const n of data.nodes || []) {
+      posMap[n.id] = n;
+      const nDep = Boolean(n.deprecated);
+      let fill = "#dae8fc", stroke = "#6c8ebf", dash = null;
+      if (nDep) { fill = "#e5e7eb"; stroke = "#6b7280"; dash = "5,3"; }
+      else if (n.node_type === "net") { fill = "#e1d5e7"; stroke = "#9673a6"; }
+      else if (n.node_type === "recovery") { fill = "#f8cecc"; stroke = "#b85450"; dash = "5,3"; }
+      else if (n.node_type === "condition") { fill = "#fff2cc"; stroke = "#d6b656"; }
+      else if (n.node_type === "external") { fill = "#f5f5f5"; stroke = "#666666"; dash = "5,4"; }
+      const g = this._el("g", { "data-node-id": n.id, style: "cursor:pointer" });
+      g.appendChild(this._el("rect", {
+        class: "node-box", "data-orig-stroke": stroke,
+        x: n.x, y: n.y, width: n.width, height: n.height, rx: 7,
+        fill, stroke, "stroke-width": 1.5, "stroke-dasharray": dash,
+      }));
+      const cmt = (n.metadata?.comment || "").trim();
+      const host = (n.metadata?.host || "").trim();
+      const t1 = this._el("text", { x: n.x + n.width / 2, y: n.y + 26, "text-anchor": "middle", "font-size": 12, "font-weight": "700", fill: nDep ? "#374151" : "#1f2937" });
+      t1.textContent = this._trunc(n.name, 22);
+      g.appendChild(t1);
+      const t2 = this._el("text", { x: n.x + n.width / 2, y: n.y + 44, "text-anchor": "middle", "font-size": 10.5, fill: "#4b5563" });
+      t2.textContent = n.node_type === "external" ? "(External)" : (cmt ? this._trunc(cmt, 22) : host);
+      g.appendChild(t2);
+      const titleEl = this._el("title");
+      titleEl.textContent = [n.name, cmt, host].filter(Boolean).join("\n");
+      g.appendChild(titleEl);
+      g.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (this.justDragged) return;
+        if (this.cb.onSelectNode) this.cb.onSelectNode(n.id);
+      });
+      nodesLayer.appendChild(g);
+    }
+
+    for (const e of data.edges || []) {
+      const s = posMap[e.source_id];
+      const t = posMap[e.target_id];
+      if (!s || !t || !e.points || e.points.length < 2) continue;
+      this._appendEdgePath(e.points, s, t, e, edgesLayer);
+    }
+
+    this.nodeBoxes = [...containers, ...(data.nodes || [])];
+    this.contentBounds = { width: (data.width || 400) + 60, height: (data.height || 300) + 60 };
     this._renderMinimap();
     this.fitToView();
     this._applyHighlightClasses();
@@ -689,6 +786,10 @@ class SvgTopologyViewer {
       }
     }
 
+    this._appendEdgePath(pts, s, t, e, targetLayer);
+  }
+
+  _appendEdgePath(pts, s, t, e, targetLayer) {
     const d = this._roundedOrthoPath(pts, 6);
     const edgeDep = Boolean(e.deprecated || this._isDeprecated(s.metadata) || this._isDeprecated(t.metadata));
     let stroke = "#475569", marker = "url(#arrow-normal)", dash = null, width = "1.6";

@@ -14,8 +14,8 @@
   - JP1/AJS3 - DA（Excelテンプレート `.xlsx`/`.xlsm`/CSV）: 双方向対応（`--source jp1-da` で図面化/Diff、`--emit-da` でA-AUTO等からDA投入用 `da_definitions.xlsx` を生成）。詳細は [docs/jp1_da_guide.md](docs/jp1_da_guide.md) 参照。
   - A-AUTO（マスターCSV）: バージョン差異（A-AUTO 50 / Ver.7・8 / `mastercsv`）を JSON カラムマッピングで吸収（英語・日本語ヘッダ標準対応）。
 - **出力フォーマット選択（`--format drawio|mermaid|both`）**:
-  - **draw.io XML (`.drawio`)**: `single`（タブ切替＋L1→L2ハイパーリンク）/ `group`（グループ別分割）/ `net`（ネット別分割）。1,000ジョブ以上でも軽快に閲覧・編集可能。
-  - **Mermaid + AI可読Markdown**: `INDEX.md` + `L1_overview.md` + `l2/<net>.md`（500ノード超自動分割＋直下にジョブ一覧Markdownテーブル付与）。
+  - **draw.io XML (`.drawio`)**: 既定は `nested`（グループ＞ネット＞ジョブを入れ子の枠で1ページに表示）。ほかに `single`（タブ切替＋L1→L2ハイパーリンク）/ `group`（グループ別分割）/ `net`（ネット別分割）。1,000ジョブ以上でも軽快に閲覧・編集可能。
+  - **Mermaid + AI可読Markdown**: `INDEX.md` + `L1_overview.md` + `l2/<net>.md`（500ノード超自動分割＋直下にジョブ一覧Markdownテーブル付与）。グループ単位の入れ子全体図 `nested/<group>.md`（subgraph の入れ子でグループ＞ネット＞ジョブを表現、範囲外との依存は破線ノード）も出力。
   - **Google Sheets / Excel台帳 (`ledger.csv`)**: `utf-8-sig`（BOM付きUTF-8）出力により文字化けせず即取り込み可能。孤立ジョブ候補フラグ（`Orphan_Flag`）自動付与。
   - **Unified IR (`ir.json`)**: AIや他ツールによる機械解析・差分比較用の中間データ。
 - **新旧トポロジーDiff (`diff` サブコマンド)**:
@@ -62,15 +62,17 @@ python -m batchdrawio convert --source aauto --input samples/aauto_networks.csv 
 python -m batchdrawio convert --source jp1-da --input samples/jp1_da_sample.xlsx --out demo_output/jp1_da --format both --split-by single --emit-ir --emit-ledger
 ```
 
-### 2c. 全階層を1枚の入れ子図にする（試作）
+### 2c. 全階層を1枚の入れ子図にする（既定の draw.io 出力）
 
-A-AUTOのネットフロー図にジョブも含めたい場合や、JP1のグループ／ネット／ジョブ階層を1ページで俯瞰したい場合に使います。
+`--split-by` を省略したときの draw.io 出力です。A-AUTOのネットフロー図にジョブも含め、JP1のグループ／ネット／ジョブ階層も1ページで俯瞰できます。
 
 ```powershell
-python -m batchdrawio convert --source aauto --input samples/aauto_networks.csv --jobs samples/aauto_jobs.csv --out demo_output/nested --format drawio --split-by nested
+python -m batchdrawio convert --source aauto --input samples/aauto_networks.csv --jobs samples/aauto_jobs.csv --out demo_output/nested --format drawio
 ```
 
-数千ジョブ規模では1ページが大きくなり draw.io での表示が重くなるため、従来の `single` / `group` との使い分けを推奨します（枠は draw.io 上で折りたたみ可能）。
+GUIの「2. トポロジー探索」でもツールバーの **入れ子全体図** で同じ図を表示できます（枠のダブルクリックでそのグループ／ネットだけに絞り込み、「Mermaid表示」でその範囲の入れ子Mermaidコードをコピー可能）。影響範囲ハイライトと「関連のみ抽出」（影響ノードとその所属グループ／ネットだけで再配置）も利用できます。
+
+数千ジョブ規模では1ページが大きくなり draw.io での表示が重くなるため、`--split-by single` / `group` との使い分けを推奨します（枠は draw.io 上で折りたたみ可能）。
 
 ### 3. 大規模環境（1,000ジョブ以上）向け推奨オプション
 
@@ -105,7 +107,7 @@ python -m batchdrawio gen-demo --out demo_1200 --nets 40 --jobs-per-net 30
 | `--mapping` | カラムマッピングJSONファイルパス | 内蔵デフォルト |
 | `--out` | 出力ディレクトリパス | 必須 |
 | `--format` | 出力形式（`drawio` / `mermaid` / `both`） | `both` |
-| `--split-by` | draw.io分割単位（`single` / `group` / `net` / `nested`）。`nested` はグループ＞ネット＞（子ネット）＞ジョブを入れ子の枠で1ページに描く試作モード（`drawio/nested_overview.drawio`）。8層を超える長いジョブ列は折り返して配置 | `single` |
+| `--split-by` | draw.io分割単位（`single` / `group` / `net` / `nested`）。`nested` はグループ＞ネット＞（子ネット）＞ジョブを入れ子の枠で1ページに描く（`drawio/nested_overview.drawio`）。8層を超える長いジョブ列は折り返して配置 | `nested` |
 | `--hide-recovery` | リカバリージョブおよび異常時エッジを非表示にする | 無効 |
 | `--exclude-old-master` | A-AUTOの旧マスタ（`(*)`）行を除外する | 無効 |
 | `--max-nodes` | Mermaid L2図の1ブロックあたり最大ノード数（超過時は自動分割） | `500` |

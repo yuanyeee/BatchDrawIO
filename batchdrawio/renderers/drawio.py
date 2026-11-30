@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import heapq
 import html
@@ -270,8 +271,18 @@ def _seg_hits_rect(x1: int, y1: int, x2: int, y2: int, rect: Rect, pad: int = 6)
 
 
 def _seg_clear(x1: int, y1: int, x2: int, y2: int, obstacles: list[Rect], pad: int = 6) -> bool:
-    for r in obstacles:
-        if _seg_hits_rect(x1, y1, x2, y2, r, pad=pad):
+    # Inlined _seg_hits_rect: this is the hottest loop on large pages (tens of millions of checks).
+    if x1 != x2 and y1 != y2:
+        return not any(_seg_hits_rect(x1, y1, x2, y2, r, pad=pad) for r in obstacles)
+    lo_x, hi_x = (x1, x2) if x1 <= x2 else (x2, x1)
+    lo_y, hi_y = (y1, y2) if y1 <= y2 else (y2, y1)
+    if x1 == x2:
+        for rx, ry, rw, rh in obstacles:
+            if rx - pad < x1 < rx + rw + pad and hi_y > ry - pad and lo_y < ry + rh + pad:
+                return False
+        return True
+    for rx, ry, rw, rh in obstacles:
+        if ry - pad < y1 < ry + rh + pad and hi_x > rx - pad and lo_x < rx + rw + pad:
             return False
     return True
 
@@ -457,12 +468,25 @@ def _dijkstra_orthogonal(
         if r[0] + r[2] + 8 >= gx_min and r[0] - 8 <= gx_max and r[1] + r[3] + 8 >= gy_min and r[1] - 8 <= gy_max
     ]
 
-    def _grid_seg_ok(x1: int, y1: int, x2: int, y2: int) -> bool:
-        for r in local_obs:
-            pad = 4 if (r == src_rect or r == tgt_rect) else 6
-            if _seg_hits_rect(x1, y1, x2, y2, r, pad=pad):
-                return False
-        return True
+    # Precompute blocked grid segments once (same test as _seg_hits_rect) instead of scanning every
+    # obstacle on every Dijkstra step: large nested pages have hundreds of obstacles per edge.
+    blocked_h: set[tuple[int, int]] = set()  # (ix, iy) -> (ix + 1, iy)
+    blocked_v: set[tuple[int, int]] = set()  # (ix, iy) -> (ix, iy + 1)
+    for r in local_obs:
+        pad = 4 if (r == src_rect or r == tgt_rect) else 6
+        left, right = r[0] - pad, r[0] + r[2] + pad
+        top, bottom = r[1] - pad, r[1] + r[3] + pad
+        seg_x = range(max(0, bisect.bisect_right(xs, left) - 1), min(nx_len - 1, bisect.bisect_left(xs, right)))
+        seg_y = range(max(0, bisect.bisect_right(ys, top) - 1), min(ny_len - 1, bisect.bisect_left(ys, bottom)))
+        for iy in range(bisect.bisect_right(ys, top), bisect.bisect_left(ys, bottom)):
+            blocked_h.update((ix, iy) for ix in seg_x)
+        for ix in range(bisect.bisect_right(xs, left), bisect.bisect_left(xs, right)):
+            blocked_v.update((ix, iy) for iy in seg_y)
+
+    def _grid_seg_ok(ix: int, iy: int, nix: int, niy: int) -> bool:
+        if iy == niy:
+            return (min(ix, nix), iy) not in blocked_h
+        return (ix, min(iy, niy)) not in blocked_v
 
     for s_ex, ex_f, ey_f, s_dir, s_st in src_candidates:
         for t_en, enx_f, eny_f, t_dir, t_st in tgt_candidates:
@@ -505,8 +529,7 @@ def _dijkstra_orthogonal(
                     neighbors.append((ix, iy + 1, 1, abs(ys[iy + 1] - cy)))
 
                 for nix, niy, nd, dist in neighbors:
-                    nx, ny = xs[nix], ys[niy]
-                    if not _grid_seg_ok(cx, cy, nx, ny):
+                    if not _grid_seg_ok(ix, iy, nix, niy):
                         continue
                     turn_penalty = 0 if nd == d else 10000
                     nc = cost + dist + turn_penalty
@@ -964,7 +987,9 @@ def _build_l2_diagram(
     for edge in graph.edges:
         if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
             continue
-        if edge.source_id in local_ids or edge.target_id in local_ids:
+        # Net-level dependencies (A-AUTO links nets, not jobs) attach to the container itself.
+        touches_net = (edge.source_id == net.id) != (edge.target_id == net.id)
+        if edge.source_id in local_ids or edge.target_id in local_ids or touches_net:
             if hide_recovery:
                 s_node = graph.nodes.get(edge.source_id)
                 t_node = graph.nodes.get(edge.target_id)
@@ -973,9 +998,9 @@ def _build_l2_diagram(
                 ):
                     continue
             relevant_edges.append(edge)
-            if edge.source_id not in local_ids:
+            if edge.source_id not in local_ids and edge.source_id != net.id:
                 incoming_nbrs.add(edge.source_id)
-            if edge.target_id not in local_ids:
+            if edge.target_id not in local_ids and edge.target_id != net.id:
                 outgoing_nbrs.add(edge.target_id)
 
     upstream_neighbors = sorted(incoming_nbrs - outgoing_nbrs)
@@ -1148,6 +1173,28 @@ def _build_l2_diagram(
     lane_counts: dict[tuple[str, int], int] = {}
 
     for idx, edge in enumerate(relevant_edges):
+        if net.id in (edge.source_id, edge.target_id):
+            # Container-level edge: route against the outside boxes only (the jobs sit inside the target).
+            other = edge.target_id if edge.source_id == net.id else edge.source_id
+            if other in cell_ids and other in abs_rects:
+                outer = {nid: r for nid, r in abs_rects.items() if nid not in local_ids}
+                outer[net.id] = (container_x, container_y, container_w, container_h)
+                port_style, wps = _route_orthogonal_edge(
+                    edge.source_id, edge.target_id, outer,
+                    header_obstacles[1:],  # the net's own header is part of the target
+                    x_corridors, y_corridors, lane_counts,
+                )
+                _add_edge_cell(
+                    root,
+                    _safe_id("edge", f"{idx}_{edge.source_id}_{edge.target_id}"),
+                    net_cid if edge.source_id == net.id else cell_ids[other],
+                    net_cid if edge.target_id == net.id else cell_ids[other],
+                    _edge_style(edge.edge_type, port_style=port_style, deprecated=net_dep),
+                    label=edge.label,
+                    parent="1",
+                    waypoints=wps,
+                )
+            continue
         s_cid = cell_ids.get(edge.source_id)
         t_cid = cell_ids.get(edge.target_id)
         if s_cid and t_cid and edge.source_id in abs_rects and edge.target_id in abs_rects:
@@ -1232,16 +1279,50 @@ def _pack_positions(
     return {nid: (col_x[col_of[nid]], row_y[row_of[nid]]) for nid in pos}
 
 
-def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
-    """One page holding the whole hierarchy: GROUP > NET > (sub NET) > JOB as nested swimlanes."""
-    diagram, root = _new_diagram("Nested_Overview", "page_nested_overview")
+_PORT_RE = re.compile(r"(exitX|exitY|entryX|entryY)=([0-9.]+)")
 
-    visible = {
-        nid: n for nid, n in graph.nodes.items() if not (hide_recovery and n.node_type == NodeType.RECOVERY)
-    }
+
+def compute_nested_layout(
+    graph: JobGraph,
+    hide_recovery: bool = False,
+    hide_deprecated: bool = False,
+    root_id: Optional[str] = None,
+    only_ids: Optional[set[str]] = None,
+) -> dict:
+    """Lay out GROUP > NET > (sub NET) > JOB as nested boxes in absolute coordinates.
+
+    Shared by the draw.io nested page and the GUI explorer's nested view. `root_id` limits the
+    layout to that node's subtree (edges leaving the subtree are dropped); `only_ids` keeps just
+    those nodes (callers include the ancestors they want drawn as containers).
+    """
+
+    def full_chain(nid: str) -> list[str]:
+        out: list[str] = []
+        cur: Optional[str] = nid
+        while cur is not None and cur in graph.nodes and cur not in out:
+            out.append(cur)
+            cur = graph.nodes[cur].parent_id
+        return out
+
+    def hidden(n: JobNode) -> bool:
+        return (hide_recovery and n.node_type == NodeType.RECOVERY) or (
+            hide_deprecated and _is_deprecated(n.metadata)
+        )
+
+    visible: dict[str, JobNode] = {}
+    for nid, n in graph.nodes.items():
+        if only_ids is not None and nid not in only_ids:
+            continue
+        anc = full_chain(nid)
+        if root_id is not None and root_id not in anc:
+            continue
+        upto = anc[: anc.index(root_id) + 1] if root_id is not None else anc
+        if not any(hidden(graph.nodes[a]) for a in upto):
+            visible[nid] = n
+
     children: dict[Optional[str], list[JobNode]] = {}
     for n in visible.values():
-        pid = n.parent_id if n.parent_id in visible else None
+        pid = n.parent_id if (n.parent_id in visible and n.id != root_id) else None
         children.setdefault(pid, []).append(n)
     edges = [
         e for e in graph.edges
@@ -1255,7 +1336,7 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
         while cur is not None and cur not in out:
             out.append(cur)
             p = visible[cur].parent_id
-            cur = p if p in visible else None
+            cur = p if (p in visible and cur != root_id) else None
         return out
 
     chains = {nid: chain(nid) for nid in visible}
@@ -1320,26 +1401,26 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
 
     place_children(children.get(None, []), pad_y=40)
 
-    cell_ids = {nid: _safe_id("nest", nid) for nid in visible}
+    boxes: list[dict] = []
     abs_rects: dict[str, Rect] = {}
 
-    def emit(n: JobNode, parent_cell: str, ox: int, oy: int, parent_dep: bool) -> None:
+    def emit(n: JobNode, parent_id: Optional[str], ox: int, oy: int, parent_dep: bool, depth: int) -> None:
         x, y = rel_pos[n.id]
         w, h = sizes[n.id]
         abs_rects[n.id] = (ox + x, oy + y, w, h)
         dep = parent_dep or _is_deprecated(n.metadata)
-        if n.id in headers:
-            style = _node_style(NodeType.GROUP, header_height=headers[n.id], deprecated=dep)
-            if n.node_type == NodeType.NET and not dep:
-                style = style.replace("fillColor=#f0f4f8;strokeColor=#4a6fa5;", "fillColor=#e1d5e7;strokeColor=#9673a6;")
-        else:
-            style = _node_style(n.node_type, deprecated=dep)
-        _add_vertex(root, cell_ids[n.id], labels[n.id], x, y, w, h, style, parent=parent_cell, metadata=n.metadata)
-        for k in children.get(n.id, []):
-            emit(k, cell_ids[n.id], ox + x, oy + y, dep)
+        kids = children.get(n.id, [])
+        boxes.append({
+            "node": n, "parent_id": parent_id, "rel_x": x, "rel_y": y,
+            "x": ox + x, "y": oy + y, "width": w, "height": h,
+            "header": headers.get(n.id, 0), "label_html": labels[n.id],
+            "deprecated": dep, "depth": depth, "child_count": len(kids),
+        })
+        for k in kids:
+            emit(k, n.id, ox + x, oy + y, dep, depth + 1)
 
     for n in children.get(None, []):
-        emit(n, "1", 0, 0, False)
+        emit(n, None, 0, 0, False, 0)
 
     header_rects = {
         nid: (abs_rects[nid][0], abs_rects[nid][1], abs_rects[nid][2], headers[nid]) for nid in headers
@@ -1347,7 +1428,8 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
     x_corridors, y_corridors = _build_corridors(list(abs_rects.values()))
     lane_counts: dict[tuple[str, int], int] = {}
 
-    for idx, e in enumerate(edges):
+    routed: list[dict] = []
+    for e in edges:
         keep = set(chains[e.source_id]) | set(chains[e.target_id])
         # Obstacles: every box except the endpoints' own ancestors; a foreign container hides its contents.
         rects: dict[str, Rect] = {e.source_id: abs_rects[e.source_id], e.target_id: abs_rects[e.target_id]}
@@ -1361,16 +1443,55 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
         port_style, wps = _route_orthogonal_edge(
             e.source_id, e.target_id, rects, hdrs, x_corridors, y_corridors, lane_counts
         )
-        e_dep = any(_is_deprecated(visible[a].metadata) for a in keep)
+        ports = {k: float(v) for k, v in _PORT_RE.findall(port_style)}
+        sx, sy, sw, sh = abs_rects[e.source_id]
+        tx, ty, tw, th = abs_rects[e.target_id]
+        p_start = (round(sx + sw * ports.get("exitX", 0.5)), round(sy + sh * ports.get("exitY", 0.5)))
+        p_end = (round(tx + tw * ports.get("entryX", 0.5)), round(ty + th * ports.get("entryY", 0.5)))
+        routed.append({
+            "edge": e, "port_style": port_style, "waypoints": wps,
+            "points": [p_start, *wps, p_end],
+            "deprecated": any(_is_deprecated(visible[a].metadata) for a in keep),
+        })
+
+    return {
+        "boxes": boxes,
+        "edges": routed,
+        "width": max((r[0] + r[2] for r in abs_rects.values()), default=0),
+        "height": max((r[1] + r[3] for r in abs_rects.values()), default=0),
+    }
+
+
+def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
+    """One page holding the whole hierarchy: GROUP > NET > (sub NET) > JOB as nested swimlanes."""
+    diagram, root = _new_diagram("Nested_Overview", "page_nested_overview")
+    layout = compute_nested_layout(graph, hide_recovery=hide_recovery)
+
+    for b in layout["boxes"]:
+        n: JobNode = b["node"]
+        if b["header"]:
+            style = _node_style(NodeType.GROUP, header_height=b["header"], deprecated=b["deprecated"])
+            if n.node_type == NodeType.NET and not b["deprecated"]:
+                style = style.replace("fillColor=#f0f4f8;strokeColor=#4a6fa5;", "fillColor=#e1d5e7;strokeColor=#9673a6;")
+        else:
+            style = _node_style(n.node_type, deprecated=b["deprecated"])
+        parent = _safe_id("nest", b["parent_id"]) if b["parent_id"] else "1"
+        _add_vertex(
+            root, _safe_id("nest", n.id), b["label_html"], b["rel_x"], b["rel_y"], b["width"], b["height"],
+            style, parent=parent, metadata=n.metadata,
+        )
+
+    for idx, r in enumerate(layout["edges"]):
+        e: JobEdge = r["edge"]
         _add_edge_cell(
             root,
             _safe_id("nedge", f"{idx}_{e.source_id}_{e.target_id}"),
-            cell_ids[e.source_id],
-            cell_ids[e.target_id],
-            _edge_style(e.edge_type, port_style=port_style, deprecated=e_dep),
+            _safe_id("nest", e.source_id),
+            _safe_id("nest", e.target_id),
+            _edge_style(e.edge_type, port_style=r["port_style"], deprecated=r["deprecated"]),
             label=e.label,
             parent="1",
-            waypoints=wps,
+            waypoints=r["waypoints"],
         )
 
     return diagram
@@ -1379,10 +1500,10 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
 def render_drawio(
     graph: JobGraph,
     out_dir: str | Path,
-    split_by: str = "single",
+    split_by: str = "nested",
     hide_recovery: bool = False,
 ) -> list[Path]:
-    """Render JobGraph to .drawio XML file(s) using single/group/net splitting, or one nested page."""
+    """Render JobGraph to one nested page (default), or to .drawio file(s) split as single/group/net."""
     base = Path(out_dir) / "drawio"
     base.mkdir(parents=True, exist_ok=True)
     nets = sorted(graph.get_nets(), key=lambda n: n.name)

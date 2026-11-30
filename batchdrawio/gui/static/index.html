@@ -176,10 +176,10 @@
             <div class="form-group">
               <label>draw.io 分割単位 <span class="hint">（1,000+ジョブはグループ別推奨）</span></label>
               <select id="convSplitBy">
-                <option value="single" selected>単一ファイル統合（全タブ＋L1→L2リンク）</option>
+                <option value="nested" selected>入れ子1枚図（グループ＞ネット＞ジョブを1ページに）</option>
+                <option value="single">単一ファイル統合（全タブ＋L1→L2リンク）</option>
                 <option value="group">グループ別（1,000+ジョブ推奨・高速）</option>
                 <option value="net">ネット別（1ジョブネット1ファイル）</option>
-                <option value="nested">入れ子1枚図（グループ＞ネット＞ジョブを1ページに・試作）</option>
               </select>
             </div>
             <div class="form-group">
@@ -235,6 +235,7 @@
           <div class="viewer-toolbar">
             <div class="btn-group">
               <button id="btnViewL1" class="btn btn-sm btn-primary">L1 全体俯瞰</button>
+              <button id="btnViewNested" class="btn btn-sm btn-outline" title="グループ＞ネット＞ジョブを1枚の入れ子図で表示">入れ子全体図</button>
               <button id="btnViewParentNet" class="btn btn-sm btn-outline" style="display:none;">↑ 親ネットへ</button>
               <span id="l2Breadcrumb" class="breadcrumb">L1 マクロ表示</span>
             </div>
@@ -277,7 +278,7 @@
 
           <div id="mermaidPanel" class="mermaid-panel" style="display:none;">
             <div class="mermaid-head">
-              <strong>AI可読 Mermaid コード（現在のL2ジョブネット）</strong>
+              <strong id="mermaidTitle">AI可読 Mermaid コード（現在のL2ジョブネット）</strong>
               <button id="copyMermaidBtn" class="btn btn-sm btn-primary">クリップボードへコピー</button>
             </div>
             <pre id="mermaidCodeBox" class="code-box"></pre>

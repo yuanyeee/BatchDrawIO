@@ -372,6 +372,98 @@ def _render_l2_net(
     out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+# Mermaid.js refuses to draw above these defaults (maxTextSize / maxEdges).
+MERMAID_MAX_TEXT = 50000
+MERMAID_MAX_EDGES = 500
+
+
+def render_nested_mermaid(
+    graph: JobGraph,
+    root_id: Optional[str] = None,
+    hide_recovery: bool = False,
+    hide_deprecated: bool = False,
+) -> str:
+    """Mermaid flowchart with nested subgraphs (GROUP > NET > sub NET > JOB) for one subtree or the whole graph.
+
+    Dependencies leaving the subtree are kept and their far end is drawn as an external node.
+    """
+
+    def hidden(n: JobNode) -> bool:
+        return (hide_recovery and n.node_type == NodeType.RECOVERY) or (
+            hide_deprecated and _is_deprecated(n.metadata)
+        )
+
+    children: dict[Optional[str], list[JobNode]] = {}
+    for n in graph.nodes.values():
+        pid = n.parent_id if n.parent_id in graph.nodes else None
+        children.setdefault(pid, []).append(n)
+
+    if root_id is not None:
+        roots = [graph.nodes[root_id]] if root_id in graph.nodes else []
+    else:
+        roots = children.get(None, [])
+
+    body: list[str] = []
+    inside: set[str] = set()
+
+    def walk(n: JobNode, indent: str) -> None:
+        if hidden(n):
+            return
+        inside.add(n.id)
+        kids = sorted(children.get(n.id, []), key=lambda k: k.name)
+        if not kids:
+            body.append(indent + _format_node_decl(n).lstrip())
+            return
+        cmt = str(n.metadata.get("comment") or "")
+        body.append(f'{indent}subgraph {safe_mermaid_id(n.id)} ["{_format_node_label(n.name, cmt)}"]')
+        for k in kids:
+            walk(k, indent + "    ")
+        body.append(f"{indent}end")
+        if n.node_type == NodeType.NET:
+            body.append(f"{indent}class {safe_mermaid_id(n.id)} {'deprecated' if _is_deprecated(n.metadata) else 'subnet'}")
+
+    for r in sorted(roots, key=lambda k: k.name):
+        walk(r, "    ")
+
+    edge_lines: list[str] = []
+    outside: set[str] = set()
+    for e in graph.edges:
+        if hide_recovery and e.edge_type == EdgeType.RECOVERY:
+            continue
+        s_in, t_in = e.source_id in inside, e.target_id in inside
+        if not (s_in or t_in) or e.source_id == e.target_id:
+            continue
+        far = e.target_id if s_in else e.source_id
+        if not (s_in and t_in):
+            far_node = graph.nodes.get(far)
+            if far_node is None or hidden(far_node):
+                continue
+            outside.add(far)
+        edge_lines.append(_format_edge(e))
+
+    lines = [
+        "flowchart LR",
+        "    classDef subnet fill:#e1d5e7,stroke:#9673a6;",
+        "    classDef deprecated fill:#e5e7eb,stroke:#6b7280,color:#4b5563,stroke-dasharray: 5 3;",
+        "    classDef recovery fill:#f8cecc,stroke:#b85450,stroke-dasharray: 4 2;",
+        "    classDef condition fill:#fff2cc,stroke:#d6b656;",
+        "    classDef external fill:#f5f5f5,stroke:#666,stroke-dasharray: 5 5;",
+        *body,
+    ]
+    for oid in sorted(outside):
+        o = graph.nodes[oid]
+        lines.append(f'    {safe_mermaid_id(oid)}["{_format_node_label(o.name, suffix="(範囲外)")}"]:::external')
+    lines.extend(edge_lines)
+    text = "\n".join(lines) + "\n"
+    if len(text) > MERMAID_MAX_TEXT or len(edge_lines) > MERMAID_MAX_EDGES:
+        text = (
+            f"%% 注意: {len(text)}文字 / {len(edge_lines)}エッジ。Mermaid既定上限"
+            f"（{MERMAID_MAX_TEXT}文字 / {MERMAID_MAX_EDGES}エッジ）を超えるため描画されない場合があります。"
+            "グループ単位で表示してください。\n" + text
+        )
+    return text
+
+
 def render_mermaid(
     graph: JobGraph,
     out_dir: str | Path,
@@ -403,6 +495,23 @@ def render_mermaid(
     _render_l1_overview(graph, l1_path, net_rel_files)
     outputs["l1"] = l1_path
 
+    # One nested (subgraph-in-subgraph) diagram per top-level group / ungrouped net.
+    nested_roots = sorted(
+        (n for n in graph.nodes.values() if n.parent_id not in graph.nodes and n.node_type in {NodeType.GROUP, NodeType.NET}),
+        key=lambda n: n.name,
+    )
+    nested_rel_files = {n.id: f"nested/{safe_filename(n.id)}.md" for n in nested_roots}
+    for n in nested_roots:
+        path = base / nested_rel_files[n.id]
+        path.parent.mkdir(parents=True, exist_ok=True)
+        code = render_nested_mermaid(graph, root_id=n.id, hide_recovery=hide_recovery)
+        path.write_text(
+            f"# 入れ子全体図: {n.name}\n\n`{n.id}` 配下のネット・ジョブを入れ子で表示します（範囲外との依存は破線ノード）。\n\n"
+            f"```mermaid\n{code}```\n",
+            encoding="utf-8",
+        )
+        outputs[f"nested:{n.id}"] = path
+
     summary = graph.summary()
     orphans = graph.detect_orphan_jobs()
     idx_lines = [
@@ -428,6 +537,12 @@ def render_mermaid(
     for net in nets:
         rel = net_rel_files[net.id]
         idx_lines.append(f"| `{net.id}` | {net.name} | [{rel}]({rel}) |")
+
+    if nested_roots:
+        idx_lines.extend(["", "### 入れ子全体図（グループ単位: グループ＞ネット＞ジョブ）", ""])
+        for n in nested_roots:
+            rel = nested_rel_files[n.id]
+            idx_lines.append(f"- [{n.name}]({rel})")
 
     if orphans:
         idx_lines.extend(["", "## 孤立ジョブ候補（先行・後行なし）", ""])
