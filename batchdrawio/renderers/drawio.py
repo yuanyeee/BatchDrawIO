@@ -6,6 +6,7 @@ import bisect
 import hashlib
 import heapq
 import html
+import math
 import re
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -1032,7 +1033,15 @@ def _build_l2_diagram(
     max_ry = max((y + DRAWIO_NODE_HEIGHT for _, y in pos.values()), default=160)
     container_w = max(440, max_rx + 60)
     container_h = max(240, max_ry + 50)
-    container_x = 40 + DRAWIO_NODE_WIDTH + 90 if upstream_neighbors else 40
+    # Many neighbor nets wrap into columns (upstream-only on the left, the rest on the right).
+    col_step = DRAWIO_NODE_WIDTH + 90
+    nbr_rows = max(
+        3,
+        (container_h - header_h - 28) // DRAWIO_Y_GAP + 1,
+        math.ceil(math.sqrt(2 * max(len(upstream_neighbors), len(downstream_neighbors), 1))),
+    )
+    up_cols = math.ceil(len(upstream_neighbors) / nbr_rows)
+    container_x = 40 + up_cols * col_step if upstream_neighbors else 40
     container_y = 52 if parent_link else 40
 
     header_obstacles: list[Rect] = [(container_x, container_y, container_w, header_h)]
@@ -1099,15 +1108,21 @@ def _build_l2_diagram(
             link=node_link,
         )
 
-    # Upstream-only cross-net neighbors placed to the left of the swimlane
+    nbr_top = container_y + header_h + 28
+    placed: list[tuple[str, int, int]] = []
     for idx, nid in enumerate(upstream_neighbors):
+        col, row = divmod(idx, nbr_rows)
+        placed.append((nid, container_x - 90 - DRAWIO_NODE_WIDTH - col * col_step, nbr_top + row * DRAWIO_Y_GAP))
+    for idx, nid in enumerate(downstream_neighbors):
+        col, row = divmod(idx, nbr_rows)
+        placed.append((nid, container_x + container_w + 90 + col * col_step, nbr_top + row * DRAWIO_Y_GAP))
+
+    for nid, nx, ny in placed:
         n_obj = graph.nodes.get(nid)
         if not n_obj:
             continue
         cid = _safe_id("nbr", nid)
         cell_ids[nid] = cid
-        nx = 40
-        ny = container_y + header_h + 28 + idx * DRAWIO_Y_GAP
         abs_rects[nid] = (nx, ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
         nbr_dep = _is_deprecated(n_obj.metadata)
         nbr_cmt = str(n_obj.metadata.get("comment") or "").strip()
@@ -1125,41 +1140,6 @@ def _build_l2_diagram(
             cid,
             nbr_label,
             nx,
-            ny,
-            DRAWIO_NODE_WIDTH,
-            DRAWIO_NODE_HEIGHT,
-            _node_style(NodeType.EXTERNAL, deprecated=nbr_dep),
-            parent="1",
-            metadata=n_obj.metadata,
-            link=nbr_link,
-        )
-
-    # Downstream / bidirectional cross-net neighbors placed to the right of the swimlane
-    ext_x = container_x + container_w + 90
-    for idx, nid in enumerate(downstream_neighbors):
-        n_obj = graph.nodes.get(nid)
-        if not n_obj:
-            continue
-        cid = _safe_id("nbr", nid)
-        cell_ids[nid] = cid
-        ny = container_y + header_h + 28 + idx * DRAWIO_Y_GAP
-        abs_rects[nid] = (ext_x, ny, DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
-        nbr_dep = _is_deprecated(n_obj.metadata)
-        nbr_cmt = str(n_obj.metadata.get("comment") or "").strip()
-        nbr_st = str(n_obj.metadata.get("status_label") or "").strip()
-        disp_nbr_cmt = f"[{nbr_st}] {nbr_cmt}".strip() if (nbr_dep and nbr_st) else nbr_cmt
-        nbr_label = _format_box_label(
-            n_obj.name,
-            disp_nbr_cmt,
-            fallback_paren="External/Other Net",
-        )
-        target_net = nid if (page_links and nid in page_links) else _resolve_owning_net(graph, nid)
-        nbr_link = page_links.get(target_net) if (page_links and target_net) else None
-        _add_vertex(
-            root,
-            cid,
-            nbr_label,
-            ext_x,
             ny,
             DRAWIO_NODE_WIDTH,
             DRAWIO_NODE_HEIGHT,
