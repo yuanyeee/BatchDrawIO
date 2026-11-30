@@ -135,6 +135,19 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         self.assertIn(("NET_DAILY_SALES", "NET_NIGHT_ACCT"), pairs)
         self.assertIn(("NET_NIGHT_ACCT", "NET_MONTH_RPT"), pairs)
 
+        for e in l2["edges"]:
+            if "NET_NIGHT_ACCT" in (e["source_id"], e["target_id"]):
+                self.assertGreaterEqual(len(e["points"]), 2)  # bus-routed to the net frame
+
+        # "関連のみ抽出" L2 uses the same left/right placement and bus routes
+        slip = urllib.parse.quote("NET_NIGHT_ACCT/CREATE_SLIP", safe="")
+        foc = self._json("GET", f"/api/graph/focus?node_id={slip}&direction=both&mode=l2&net_id=NET_NIGHT_ACCT")["l2"]
+        fx = {n["id"]: n["x"] for n in foc["external_nodes"]}
+        self.assertLess(fx["NET_DAILY_SALES"], foc["net"]["x"])
+        self.assertGreater(fx["NET_MONTH_RPT"], foc["net"]["x"] + foc["net"]["width"])
+        net_edges = [e for e in foc["edges"] if "NET_NIGHT_ACCT" in (e["source_id"], e["target_id"])]
+        self.assertTrue(net_edges and all(len(e["points"]) >= 2 for e in net_edges))
+
         gen = urllib.parse.quote("NET_MONTH_RPT/GEN_PDF", safe="")
         focus = self._json("GET", f"/api/graph/focus?node_id={gen}&direction=up&mode=nested")
         self.assertEqual(focus["mode"], "nested")

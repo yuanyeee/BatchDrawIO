@@ -682,6 +682,8 @@
         const info = await apiFetch(`/api/graph/node?id=${encodeURIComponent(nid)}`);
         if (CURRENT_VIEW.mode === "l2" && info.owning_net_id && info.owning_net_id !== CURRENT_VIEW.netId) {
           await showL2(info.owning_net_id);
+        } else if (CURRENT_VIEW.mode === "nested" && !isInNestedView(nid)) {
+          await showNested(null);  // target is outside the scoped group: widen to the whole diagram
         }
         await selectNode(nid, { center: true });
       });
@@ -768,7 +770,11 @@
         renderImpactSummary(res.impact);
         if (res.mode === "l1" && res.l1) VIEWER.renderL1(res.l1);
         else if (res.mode === "l2" && res.l2) VIEWER.renderL2(res.l2);
-        else if (res.mode === "nested" && res.nested) VIEWER.renderNested(res.nested);
+        else if (res.mode === "nested" && res.nested) {
+          VIEWER.renderNested(res.nested);
+          $("#mermaidTitle").textContent = "AI可読 Mermaid コード（入れ子）";
+          $("#mermaidCodeBox").textContent = "%% 「関連のみ抽出」中は Mermaid コードを出力しません。抽出を解除すると表示されます。";
+        }
         VIEWER.setImpact(res.impact, CURRENT_NODE_ID);
         VIEWER.fitToView();
         return;

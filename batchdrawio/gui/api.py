@@ -295,6 +295,89 @@ def _build_l1_payload(graph: JobGraph, hide_deprecated: bool = False) -> dict[st
     }
 
 
+def _layout_l2_neighbors(
+    graph: JobGraph,
+    net_id: str,
+    edges: list[JobEdge],
+    local_ids: set[str],
+    container_w: int,
+    container_h: int,
+) -> tuple[int, list[dict[str, Any]], dict[tuple[str, str], list[list[int]]]]:
+    """Place L2 neighbor nets: upstream-only on the left, the rest on the right, wrapped into columns.
+
+    Returns the net frame's x, the neighbor boxes, and bus routes for edges attached to the net frame
+    (they run through the gap beside the net, a corridor above the boxes and the gap before each column).
+    """
+    upstream_ids: set[str] = set()
+    downstream_ids: set[str] = set()
+    for e in edges:
+        if e.source_id not in local_ids and e.source_id != net_id:
+            upstream_ids.add(e.source_id)
+        if e.target_id not in local_ids and e.target_id != net_id:
+            downstream_ids.add(e.target_id)
+    left_ids = sorted(upstream_ids - downstream_ids)
+    right_ids = sorted((upstream_ids | downstream_ids) - set(left_ids))
+    col_step = DEFAULT_NODE_WIDTH + 60
+    rows = max(3, (container_h - 20) // 90, math.ceil(math.sqrt(2 * max(len(left_ids), len(right_ids), 1))))
+    left_cols = math.ceil(len(left_ids) / rows)
+    container_x = 40 + left_cols * col_step + 20 if left_ids else 40
+    net_right = container_x + container_w
+    bus_y = 24  # corridor above every box
+
+    place: dict[str, tuple[int, int, int, str]] = {}  # id -> (x, y, column, side)
+    for idx, nid in enumerate(left_ids):
+        col, row = divmod(idx, rows)
+        place[nid] = (container_x - 20 - DEFAULT_NODE_WIDTH - col * col_step, 52 + row * 90, col, "left")
+    for idx, nid in enumerate(right_ids):
+        col, row = divmod(idx, rows)
+        place[nid] = (net_right + 60 + col * col_step, 52 + row * 90, col, "right")
+
+    boxes = [
+        {
+            "id": nid,
+            "name": graph.nodes[nid].name,
+            "node_type": NodeType.EXTERNAL.value,
+            "x": px,
+            "y": py,
+            "width": DEFAULT_NODE_WIDTH,
+            "height": DEFAULT_NODE_HEIGHT,
+            "metadata": graph.nodes[nid].metadata,
+        }
+        for nid, (px, py, _, _) in place.items()
+        if nid in graph.nodes
+    ]
+
+    def bus_points(nid: str) -> list[list[int]]:
+        px, py, col, side = place[nid]
+        ty = py + DEFAULT_NODE_HEIGHT // 2
+        sy = 40 + 14
+        if side == "right":
+            sx, near, trunk, tx = net_right, net_right + 30, px - 30, px
+        else:
+            sx, near, trunk, tx = container_x, container_x - 10, px + DEFAULT_NODE_WIDTH + 30, px + DEFAULT_NODE_WIDTH
+        pts = [(sx, sy), (near, sy)]
+        if col > 0:
+            pts += [(near, bus_y), (trunk, bus_y)]
+        pts += [(trunk, ty), (tx, ty)]
+        out: list[list[int]] = []
+        for p in pts:  # drop repeats and collinear middles so the SVG path has no zero-length bends
+            if out and list(p) == out[-1]:
+                continue
+            if len(out) >= 2 and (out[-2][0] == out[-1][0] == p[0] or out[-2][1] == out[-1][1] == p[1]):
+                out[-1] = list(p)
+            else:
+                out.append(list(p))
+        return out
+
+    routes: dict[tuple[str, str], list[list[int]]] = {}
+    for e in edges:
+        if e.source_id == net_id and e.target_id in place:
+            routes[(e.source_id, e.target_id)] = bus_points(e.target_id)
+        elif e.target_id == net_id and e.source_id in place:
+            routes[(e.source_id, e.target_id)] = bus_points(e.source_id)[::-1]
+    return container_x, boxes, routes
+
+
 def _build_l2_payload(
     graph: JobGraph,
     net_id: str,
@@ -315,8 +398,6 @@ def _build_l2_payload(
     local_ids = {n.id for n in descendants}
     relevant_edges: list[JobEdge] = []
     neighbor_ids: set[str] = set()
-    upstream_ids: set[str] = set()
-    downstream_ids: set[str] = set()
     for edge in graph.edges:
         if hide_recovery and edge.edge_type == EdgeType.RECOVERY:
             continue
@@ -338,22 +419,15 @@ def _build_l2_payload(
             relevant_edges.append(edge)
             if edge.source_id not in local_ids and edge.source_id != net.id:
                 neighbor_ids.add(edge.source_id)
-                upstream_ids.add(edge.source_id)
             if edge.target_id not in local_ids and edge.target_id != net.id:
                 neighbor_ids.add(edge.target_id)
-                downstream_ids.add(edge.target_id)
 
     pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=True)
     container_w = max(420, max((x + DEFAULT_NODE_WIDTH for x, _ in pos.values()), default=360) + 50)
     container_h = max(232, max((y + DEFAULT_NODE_HEIGHT for _, y in pos.values()), default=160) + 62)
-    # Upstream-only neighbors go left of the net, everything else right (same as the draw.io L2 page).
-    left_ids = sorted(upstream_ids - downstream_ids)
-    right_ids = sorted(neighbor_ids - set(left_ids))
-    # Many neighbor nets wrap into columns; arrows to them run as a bus through the column gaps.
-    col_step = DEFAULT_NODE_WIDTH + 60
-    rows = max(3, (container_h - 20) // 90, math.ceil(math.sqrt(2 * max(len(left_ids), len(right_ids), 1))))
-    left_cols = math.ceil(len(left_ids) / rows)
-    container_x = 40 + left_cols * col_step + 20 if left_ids else 40
+    container_x, ext_nodes_out, bus_routes = _layout_l2_neighbors(
+        graph, net.id, relevant_edges, local_ids, container_w, container_h
+    )
 
     nodes_out: list[dict[str, Any]] = []
     for n in descendants:
@@ -373,62 +447,11 @@ def _build_l2_payload(
     parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
     parent_net_id = parent_node.id if (parent_node and parent_node.node_type == NodeType.NET) else None
 
-    net_right = container_x + container_w
-    bus_y = 24  # corridor above every box
-    nbr_place: dict[str, tuple[int, int, int, str]] = {}  # id -> (x, y, column, side)
-    for idx, nid in enumerate(left_ids):
-        col, row = divmod(idx, rows)
-        nbr_place[nid] = (container_x - 20 - DEFAULT_NODE_WIDTH - col * col_step, 52 + row * 90, col, "left")
-    for idx, nid in enumerate(right_ids):
-        col, row = divmod(idx, rows)
-        nbr_place[nid] = (net_right + 60 + col * col_step, 52 + row * 90, col, "right")
-
-    ext_nodes_out: list[dict[str, Any]] = []
-    for nid, (px, py, _, _) in nbr_place.items():
-        n_obj = graph.nodes.get(nid)
-        if not n_obj:
-            continue
-        ext_nodes_out.append({
-            "id": n_obj.id,
-            "name": n_obj.name,
-            "node_type": NodeType.EXTERNAL.value,
-            "x": px,
-            "y": py,
-            "width": DEFAULT_NODE_WIDTH,
-            "height": DEFAULT_NODE_HEIGHT,
-            "metadata": n_obj.metadata,
-        })
-
-    def bus_points(nid: str) -> list[list[int]]:
-        """Net frame -> neighbor, via the gap beside the net, the top corridor and the gap before its column."""
-        px, py, col, side = nbr_place[nid]
-        ty = py + DEFAULT_NODE_HEIGHT // 2
-        sy = 40 + 14
-        if side == "right":
-            sx, near, trunk, tx = net_right, net_right + 30, px - 30, px
-        else:
-            sx, near, trunk, tx = container_x, container_x - 10, px + DEFAULT_NODE_WIDTH + 30, px + DEFAULT_NODE_WIDTH
-        pts = [(sx, sy), (near, sy)]
-        if col > 0:
-            pts += [(near, bus_y), (trunk, bus_y)]
-        pts += [(trunk, ty), (tx, ty)]
-        out: list[list[int]] = []
-        for p in pts:  # drop repeats and collinear middles so the SVG path has no zero-length bends
-            if out and list(p) == out[-1]:
-                continue
-            if len(out) >= 2 and (out[-2][0] == out[-1][0] == p[0] or out[-2][1] == out[-1][1] == p[1]):
-                out[-1] = list(p)
-            else:
-                out.append(list(p))
-        return out
-
     edges_out = []
     for e in relevant_edges:
         ed = e.to_dict()
-        if e.source_id == net.id and e.target_id in nbr_place:
-            ed["points"] = bus_points(e.target_id)
-        elif e.target_id == net.id and e.source_id in nbr_place:
-            ed["points"] = bus_points(e.source_id)[::-1]
+        if (e.source_id, e.target_id) in bus_routes:
+            ed["points"] = bus_routes[(e.source_id, e.target_id)]
         ed["deprecated"] = (
             net_is_dep
             or _is_deprecated_node(graph.nodes.get(e.source_id))
@@ -809,24 +832,16 @@ def _build_focus_payload(
     pos = compute_node_positions(descendants, relevant_edges, prefer_native_coords=False)
     cw = max(420, max((x + DEFAULT_NODE_WIDTH for x, _ in pos.values()), default=360) + 50)
     ch = max(232, max((y + DEFAULT_NODE_HEIGHT for _, y in pos.values()), default=160) + 62)
+    cx, ext_nodes_out, bus_routes = _layout_l2_neighbors(graph, net.id, relevant_edges, local_ids, cw, ch)
     nodes_out = [
         {
             "id": n.id, "name": n.name, "node_type": n.node_type.value,
-            "x": 40 + pos[n.id][0], "y": 52 + pos[n.id][1],
+            "x": cx + pos[n.id][0], "y": 52 + pos[n.id][1],
             "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT,
             "child_count": len(graph.get_children(n.id)) if n.node_type == NodeType.NET else 0,
             "metadata": n.metadata,
         }
         for n in descendants
-    ]
-    ext_nodes_out = [
-        {
-            "id": graph.nodes[nid].id, "name": graph.nodes[nid].name, "node_type": NodeType.EXTERNAL.value,
-            "x": 40 + cw + 60, "y": 40 + idx * 90,
-            "width": DEFAULT_NODE_WIDTH, "height": DEFAULT_NODE_HEIGHT, "metadata": graph.nodes[nid].metadata,
-        }
-        for idx, nid in enumerate(sorted(neighbor_ids))
-        if nid in graph.nodes
     ]
     parent_node = graph.nodes.get(net.parent_id) if net.parent_id else None
     parent_net_id = parent_node.id if (parent_node and parent_node.node_type == NodeType.NET) else None
@@ -834,10 +849,13 @@ def _build_focus_payload(
         "mode": "l2",
         "impact": impact,
         "l2": {
-            "net": {"id": net.id, "name": net.name, "parent_net_id": parent_net_id, "x": 40, "y": 40, "width": cw, "height": ch, "metadata": net.metadata},
+            "net": {"id": net.id, "name": net.name, "parent_net_id": parent_net_id, "x": cx, "y": 40, "width": cw, "height": ch, "metadata": net.metadata},
             "nodes": nodes_out,
             "external_nodes": ext_nodes_out,
-            "edges": [e.to_dict() for e in relevant_edges],
+            "edges": [
+                {**e.to_dict(), **({"points": bus_routes[(e.source_id, e.target_id)]} if (e.source_id, e.target_id) in bus_routes else {})}
+                for e in relevant_edges
+            ],
             "mermaid": "",
         },
     }

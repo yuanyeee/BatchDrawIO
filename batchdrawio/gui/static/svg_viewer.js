@@ -324,6 +324,14 @@ class SvgTopologyViewer {
     const activeNets = new Set(this.impactState.affected_nets || []);
     const startRoot = this.impactState.start_root_net || null;
     const hasExactStart = this.nodeBoxes.some((b) => b.id === this.impactState.node_id);
+    // Nested view: a frame (e.g. GROUP) that contains anything highlighted stays fully visible.
+    const litFrames = new Set();
+    if (this.nestedParents) {
+      for (const id of [this.impactState.node_id, ...up, ...down, ...upNets, ...downNets, ...activeNets]) {
+        let p = this.nestedParents.get(id);
+        while (p && !litFrames.has(p)) { litFrames.add(p); p = this.nestedParents.get(p); }
+      }
+    }
 
     const edgeDirMap = new Map();
     for (const e of [...(this.impactState.highlight_edges || []), ...(this.impactState.l1_highlight_edges || [])]) {
@@ -339,7 +347,7 @@ class SvgTopologyViewer {
       const isStart = nid === this.impactState.node_id || (!hasExactStart && startRoot && nid === startRoot);
       const isUp = up.has(nid) || upNets.has(nid);
       const isDown = down.has(nid) || downNets.has(nid);
-      const hit = isStart || isUp || isDown || activeNets.has(nid);
+      const hit = isStart || isUp || isDown || activeNets.has(nid) || litFrames.has(nid);
       el.style.opacity = hit ? "1" : "0.2";
       const box = el.querySelector(".node-box");
       if (box) {
@@ -381,6 +389,7 @@ class SvgTopologyViewer {
   }
 
   renderL1(data, opts = {}) {
+    this.nestedParents = null;
     this.rootG.innerHTML = "";
     const containersLayer = this._el("g");
     const edgesLayer = this._el("g");
@@ -481,6 +490,7 @@ class SvgTopologyViewer {
   }
 
   renderL2(data) {
+    this.nestedParents = null;
     this.rootG.innerHTML = "";
     const containersLayer = this._el("g");
     const edgesLayer = this._el("g");
@@ -616,7 +626,7 @@ class SvgTopologyViewer {
       }));
       const cmt = (c.metadata?.comment || "").trim();
       const t = this._el("text", { x: c.x + 10, y: c.y + 18, "font-weight": "700", "font-size": 12, fill: dep ? "#374151" : "#1e3a8a" });
-      t.textContent = cmt ? `${c.name} (${cmt})` : c.name;
+      t.textContent = this._trunc(cmt ? `${c.name} (${cmt})` : c.name, Math.max(8, Math.floor((c.width - 20) / 7)));
       g.appendChild(t);
       const titleEl = this._el("title");
       titleEl.textContent = [c.name, cmt, "ダブルクリックでこの範囲だけ表示"].filter(Boolean).join("\n");
@@ -678,6 +688,7 @@ class SvgTopologyViewer {
     }
 
     this.nodeBoxes = [...containers, ...(data.nodes || [])];
+    this.nestedParents = new Map(this.nodeBoxes.map((b) => [b.id, b.parent_id]));
     this.contentBounds = { width: (data.width || 400) + 60, height: (data.height || 300) + 60 };
     this._renderMinimap();
     this.fitToView();
