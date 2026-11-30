@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import re
 import tempfile
@@ -168,6 +169,57 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             self.assertEqual(len(net_files), 3)  # L1 + 2 nets
             for p in net_files:
                 ET.fromstring(p.read_text(encoding="utf-8"))
+
+    def test_drawio_nested_single_page_hierarchy(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            generate_synthetic_demo(tmp_path / "demo", nets=6, jobs_per_net=30)  # long chains -> snake wrap
+            graphs = {
+                "jp1": parse_jp1_file(SAMPLES_DIR / "jp1_sample.ajs"),
+                "aauto": parse_aauto_csv(SAMPLES_DIR / "aauto_networks.csv", SAMPLES_DIR / "aauto_jobs.csv"),
+                "big": parse_aauto_csv(tmp_path / "demo" / "demo_networks.csv", tmp_path / "demo" / "demo_jobs.csv"),
+            }
+            for name, graph in graphs.items():
+                with self.subTest(name):
+                    files = render_drawio(graph, tmp_path / name, split_by="nested")
+                    self.assertEqual([f.name for f in files], ["nested_overview.drawio"])
+                    diagrams = ET.fromstring(files[0].read_text(encoding="utf-8")).findall("diagram")
+                    self.assertEqual(len(diagrams), 1)
+
+                    cells = {}
+                    for obj in diagrams[0].iter("UserObject"):
+                        c = obj.find("mxCell")
+                        g = c.find("mxGeometry")
+                        cells[obj.get("id")] = (
+                            c.get("parent"),
+                            *(int(g.get(k)) for k in ("x", "y", "width", "height")),
+                        )
+                    self.assertEqual(len(cells), len(graph.nodes))
+                    edge_count = sum(1 for c in diagrams[0].iter("mxCell") if c.get("edge") == "1")
+                    self.assertEqual(edge_count, len(graph.edges))
+
+                    # Every job is drawn inside its net's container cell
+                    by_node = {nid: f"nest_{hashlib.md5(nid.encode('utf-8')).hexdigest()[:12]}" for nid in graph.nodes}
+                    for n in graph.nodes.values():
+                        if n.parent_id:
+                            self.assertEqual(cells[by_node[n.id]][0], by_node[n.parent_id], n.id)
+
+                    # Children fit inside their parent; siblings never overlap
+                    siblings: dict[str, list] = {}
+                    for cid, (parent, x, y, w, h) in cells.items():
+                        siblings.setdefault(parent, []).append((x, y, w, h))
+                        if parent in cells:
+                            pw, ph = cells[parent][3], cells[parent][4]
+                            self.assertTrue(x >= 0 and y >= 0 and x + w <= pw and y + h <= ph, cid)
+                    for boxes in siblings.values():
+                        for i, a in enumerate(boxes):
+                            for b in boxes[i + 1:]:
+                                overlap = a[0] < b[0] + b[2] and b[0] < a[0] + a[2] and a[1] < b[1] + b[3] and b[1] < a[1] + a[3]
+                                self.assertFalse(overlap, (a, b))
+
+            # hide_recovery drops recovery jobs and their edges
+            hidden = render_drawio(graphs["jp1"], tmp_path / "hid", split_by="nested", hide_recovery=True)[0]
+            self.assertNotIn("REC_NOTIFY", hidden.read_text(encoding="utf-8"))
 
     def test_ir_roundtrip_ledger_and_diff(self) -> None:
         g_old = parse_aauto_csv(SAMPLES_DIR / "aauto_networks.csv", SAMPLES_DIR / "aauto_jobs.csv")

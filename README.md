@@ -62,6 +62,16 @@ python -m batchdrawio convert --source aauto --input samples/aauto_networks.csv 
 python -m batchdrawio convert --source jp1-da --input samples/jp1_da_sample.xlsx --out demo_output/jp1_da --format both --split-by single --emit-ir --emit-ledger
 ```
 
+### 2c. 全階層を1枚の入れ子図にする（試作）
+
+A-AUTOのネットフロー図にジョブも含めたい場合や、JP1のグループ／ネット／ジョブ階層を1ページで俯瞰したい場合に使います。
+
+```powershell
+python -m batchdrawio convert --source aauto --input samples/aauto_networks.csv --jobs samples/aauto_jobs.csv --out demo_output/nested --format drawio --split-by nested
+```
+
+数千ジョブ規模では1ページが大きくなり draw.io での表示が重くなるため、従来の `single` / `group` との使い分けを推奨します（枠は draw.io 上で折りたたみ可能）。
+
 ### 3. 大規模環境（1,000ジョブ以上）向け推奨オプション
 
 1,000ジョブ以上の環境では `--split-by group`（業務グループ単位で `.drawio` を分割）を推奨します。
@@ -95,7 +105,7 @@ python -m batchdrawio gen-demo --out demo_1200 --nets 40 --jobs-per-net 30
 | `--mapping` | カラムマッピングJSONファイルパス | 内蔵デフォルト |
 | `--out` | 出力ディレクトリパス | 必須 |
 | `--format` | 出力形式（`drawio` / `mermaid` / `both`） | `both` |
-| `--split-by` | draw.io分割単位（`single` / `group` / `net`） | `single` |
+| `--split-by` | draw.io分割単位（`single` / `group` / `net` / `nested`）。`nested` はグループ＞ネット＞（子ネット）＞ジョブを入れ子の枠で1ページに描く試作モード（`drawio/nested_overview.drawio`）。8層を超える長いジョブ列は折り返して配置 | `single` |
 | `--hide-recovery` | リカバリージョブおよび異常時エッジを非表示にする | 無効 |
 | `--exclude-old-master` | A-AUTOの旧マスタ（`(*)`）行を除外する | 無効 |
 | `--max-nodes` | Mermaid L2図の1ブロックあたり最大ノード数（超過時は自動分割） | `500` |

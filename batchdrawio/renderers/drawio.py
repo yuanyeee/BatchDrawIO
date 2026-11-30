@@ -1202,17 +1202,196 @@ def _resolve_parent_nav(
     return l1_link, "L1 全体俯瞰へ戻る"
 
 
+def _pack_positions(
+    pos: dict[str, Point],
+    sizes: dict[str, tuple[int, int]],
+    pad_x: int,
+    pad_y: int,
+    gap_x: int = DRAWIO_X_GAP - DRAWIO_NODE_WIDTH,
+    gap_y: int = DRAWIO_Y_GAP - DRAWIO_NODE_HEIGHT,
+    max_cols: int = 8,
+) -> dict[str, Point]:
+    """Turn grid positions into non-overlapping ones for children of varying size.
+
+    Layers beyond `max_cols` wrap into a new band below (snake), so long job chains stay readable.
+    """
+    xs = {x: i for i, x in enumerate(sorted({x for x, _ in pos.values()}))}
+    ys = {y: i for i, y in enumerate(sorted({y for _, y in pos.values()}))}
+    n_rows = len(ys)
+    col_of = {nid: xs[x] % max_cols for nid, (x, _) in pos.items()}
+    row_of = {nid: ys[y] + (xs[x] // max_cols) * n_rows for nid, (x, y) in pos.items()}
+    n_cols = min(len(xs), max_cols)
+    n_rows *= (len(xs) - 1) // max_cols + 1
+    col_w = [0] * n_cols
+    row_h = [0] * n_rows
+    for nid, (w, h) in sizes.items():
+        col_w[col_of[nid]] = max(col_w[col_of[nid]], w)
+        row_h[row_of[nid]] = max(row_h[row_of[nid]], h)
+    col_x = [pad_x + sum(col_w[:i]) + gap_x * i for i in range(n_cols)]
+    row_y = [pad_y + sum(row_h[:i]) + gap_y * i for i in range(n_rows)]
+    return {nid: (col_x[col_of[nid]], row_y[row_of[nid]]) for nid in pos}
+
+
+def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
+    """One page holding the whole hierarchy: GROUP > NET > (sub NET) > JOB as nested swimlanes."""
+    diagram, root = _new_diagram("Nested_Overview", "page_nested_overview")
+
+    visible = {
+        nid: n for nid, n in graph.nodes.items() if not (hide_recovery and n.node_type == NodeType.RECOVERY)
+    }
+    children: dict[Optional[str], list[JobNode]] = {}
+    for n in visible.values():
+        pid = n.parent_id if n.parent_id in visible else None
+        children.setdefault(pid, []).append(n)
+    edges = [
+        e for e in graph.edges
+        if e.source_id in visible and e.target_id in visible and e.source_id != e.target_id
+        and not (hide_recovery and e.edge_type == EdgeType.RECOVERY)
+    ]
+
+    def chain(nid: str) -> list[str]:
+        out: list[str] = []
+        cur: Optional[str] = nid
+        while cur is not None and cur not in out:
+            out.append(cur)
+            p = visible[cur].parent_id
+            cur = p if p in visible else None
+        return out
+
+    chains = {nid: chain(nid) for nid in visible}
+
+    def lifted_edges(kid_ids: set[str]) -> list[JobEdge]:
+        # Project every edge onto the pair of direct children of this container it connects.
+        out: list[JobEdge] = []
+        for e in edges:
+            s = next((a for a in chains[e.source_id] if a in kid_ids), None)
+            t = next((a for a in chains[e.target_id] if a in kid_ids), None)
+            if s and t and s != t:
+                out.append(JobEdge(s, t, e.edge_type))
+        return out
+
+    rel_pos: dict[str, Point] = {}
+    sizes: dict[str, tuple[int, int]] = {}
+    headers: dict[str, int] = {}
+    labels: dict[str, str] = {}
+
+    def node_label(n: JobNode) -> str:
+        dep = _is_deprecated(n.metadata)
+        cmt = str(n.metadata.get("comment") or "").strip()
+        st = str(n.metadata.get("status_label") or "").strip()
+        disp = f"[{st}] {cmt}".strip() if (dep and st) else cmt
+        fb = "External" if n.node_type == NodeType.EXTERNAL else ""
+        return _format_box_label(n.name, disp, fallback_paren=fb)
+
+    def measure(n: JobNode) -> tuple[int, int]:
+        labels[n.id] = node_label(n)
+        kids = children.get(n.id, [])
+        if not kids:
+            sizes[n.id] = (DRAWIO_NODE_WIDTH, DRAWIO_NODE_HEIGHT)
+            return sizes[n.id]
+        header_h = 46 if "<br/>" in labels[n.id] else 30
+        headers[n.id] = header_h
+        place_children(kids, pad_y=header_h + 26)
+        w = max(rel_pos[k.id][0] + sizes[k.id][0] for k in kids) + DRAWIO_PADDING_X
+        h = max(rel_pos[k.id][1] + sizes[k.id][1] for k in kids) + 40
+        sizes[n.id] = (max(320, w), max(160, h))
+        return sizes[n.id]
+
+    def place_children(kids: list[JobNode], pad_y: int) -> None:
+        for k in kids:
+            measure(k)
+        kid_ids = {k.id for k in kids}
+        # Keep JP1 el= coordinates when a container holds only jobs that carry them.
+        native = all(k.id not in headers for k in kids) and any(k.grid_x is not None for k in kids)
+        pos = compute_node_positions(
+            kids,
+            lifted_edges(kid_ids),
+            prefer_native_coords=native,
+            scale_x=1.6,
+            scale_y=1.3,
+            x_gap=DRAWIO_X_GAP,
+            y_gap=DRAWIO_Y_GAP,
+            padding_x=DRAWIO_PADDING_X,
+            padding_y=pad_y,
+        )
+        if not native:
+            pos = _pack_positions(pos, {k.id: sizes[k.id] for k in kids}, DRAWIO_PADDING_X, pad_y)
+        rel_pos.update(pos)
+
+    place_children(children.get(None, []), pad_y=40)
+
+    cell_ids = {nid: _safe_id("nest", nid) for nid in visible}
+    abs_rects: dict[str, Rect] = {}
+
+    def emit(n: JobNode, parent_cell: str, ox: int, oy: int, parent_dep: bool) -> None:
+        x, y = rel_pos[n.id]
+        w, h = sizes[n.id]
+        abs_rects[n.id] = (ox + x, oy + y, w, h)
+        dep = parent_dep or _is_deprecated(n.metadata)
+        if n.id in headers:
+            style = _node_style(NodeType.GROUP, header_height=headers[n.id], deprecated=dep)
+            if n.node_type == NodeType.NET and not dep:
+                style = style.replace("fillColor=#f0f4f8;strokeColor=#4a6fa5;", "fillColor=#e1d5e7;strokeColor=#9673a6;")
+        else:
+            style = _node_style(n.node_type, deprecated=dep)
+        _add_vertex(root, cell_ids[n.id], labels[n.id], x, y, w, h, style, parent=parent_cell, metadata=n.metadata)
+        for k in children.get(n.id, []):
+            emit(k, cell_ids[n.id], ox + x, oy + y, dep)
+
+    for n in children.get(None, []):
+        emit(n, "1", 0, 0, False)
+
+    header_rects = {
+        nid: (abs_rects[nid][0], abs_rects[nid][1], abs_rects[nid][2], headers[nid]) for nid in headers
+    }
+    x_corridors, y_corridors = _build_corridors(list(abs_rects.values()))
+    lane_counts: dict[tuple[str, int], int] = {}
+
+    for idx, e in enumerate(edges):
+        keep = set(chains[e.source_id]) | set(chains[e.target_id])
+        # Obstacles: every box except the endpoints' own ancestors; a foreign container hides its contents.
+        rects: dict[str, Rect] = {e.source_id: abs_rects[e.source_id], e.target_id: abs_rects[e.target_id]}
+        for nid, r in abs_rects.items():
+            if nid in keep:
+                continue
+            if any(a not in keep for a in chains[nid][1:]):
+                continue
+            rects[nid] = r
+        hdrs = [header_rects[a] for a in keep if a in header_rects and a not in (e.source_id, e.target_id)]
+        port_style, wps = _route_orthogonal_edge(
+            e.source_id, e.target_id, rects, hdrs, x_corridors, y_corridors, lane_counts
+        )
+        e_dep = any(_is_deprecated(visible[a].metadata) for a in keep)
+        _add_edge_cell(
+            root,
+            _safe_id("nedge", f"{idx}_{e.source_id}_{e.target_id}"),
+            cell_ids[e.source_id],
+            cell_ids[e.target_id],
+            _edge_style(e.edge_type, port_style=port_style, deprecated=e_dep),
+            label=e.label,
+            parent="1",
+            waypoints=wps,
+        )
+
+    return diagram
+
+
 def render_drawio(
     graph: JobGraph,
     out_dir: str | Path,
     split_by: str = "single",
     hide_recovery: bool = False,
 ) -> list[Path]:
-    """Render JobGraph to .drawio XML file(s) using single/group/net splitting."""
+    """Render JobGraph to .drawio XML file(s) using single/group/net splitting, or one nested page."""
     base = Path(out_dir) / "drawio"
     base.mkdir(parents=True, exist_ok=True)
     nets = sorted(graph.get_nets(), key=lambda n: n.name)
     written: list[Path] = []
+
+    if split_by == "nested":
+        out_path = base / "nested_overview.drawio"
+        _write_mxfile([_build_nested_diagram(graph, hide_recovery)], out_path)
+        return [out_path]
 
     if split_by == "single":
         page_ids = {net.id: _safe_id("page", net.id) for net in nets}
