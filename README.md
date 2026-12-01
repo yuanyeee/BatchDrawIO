@@ -20,6 +20,7 @@
   - **Unified IR (`ir.json`)**: AIや他ツールによる機械解析・差分比較用の中間データ。
 - **新旧トポロジーDiff (`diff` サブコマンド)**:
   - A-AUTOとJP1の `ir.json` を比較し、ノード・先行/後行エッジの欠落や追加を `diff_report.md` / `diff_report.json` に出力。
+  - 同じシステム同士（A-AUTO ⇔ A-AUTO / JP1 ⇔ JP1）は世代比較として、属性変更・所属移動も検出し、色分けした差分図 `diff_overview.drawio` と変更一覧CSVを出力。
 
 ---
 
@@ -88,6 +89,24 @@ python -m batchdrawio convert --source jp1 --input prod_all.ajs --out out_prod -
 python -m batchdrawio diff --old demo_output/aauto/ir.json --new demo_output/jp1/ir.json --out demo_output/diff
 ```
 
+### 4b. 世代比較（A-AUTO ⇔ A-AUTO / JP1 ⇔ JP1）
+
+同じシステムの新旧 `ir.json` を渡すと自動で世代比較になり、ID完全一致で照合したうえで **追加・削除・変更（コマンド等の属性）・移動（所属グループ／ネットの変更）** を検出します。
+
+```powershell
+python -m batchdrawio diff --old ir_1129.json --new ir_1201.json --out demo_output/gen_diff
+```
+
+出力: `diff_report.md` / `diff_report.json` に加え、変更一覧 `diff_changes.csv`（Excel用）と、差分を色分けした入れ子1枚図 `diff_overview.drawio`（追加=緑、削除=赤破線、変更=橙、移動=青）。
+
+### 4c. 複数ウィンドウで並べて比較（GUI）
+
+ヘッダーの **＋新しいウィンドウ** で、別のデータを読み込んだウィンドウを並べて開けます（ウィンドウごとに独立したデータ）。
+
+- 「3. 新旧Diff検証」で **別ウィンドウ: …** や **このウィンドウの前回読込分** を選ぶと、ファイルを読み直さずに比較できます。
+- 世代比較の結果は **差分を図で見る（新しいウィンドウ）** で、色分けした入れ子全体図として開けます。
+- 「2. トポロジー探索」の **他ウィンドウと連動** がONのとき、あるウィンドウでジョブを選ぶと他のウィンドウでも同じジョブが選択されます。
+
 ### 5. 大規模デモデータの生成（ベンチマーク・検証用）
 
 ```powershell
@@ -122,6 +141,7 @@ python -m batchdrawio gen-demo --out demo_1200 --nets 40 --jobs-per-net 30
 | :--- | :--- | :--- |
 | `--old` / `--new` | 比較する旧／新環境の `ir.json` | 必須 |
 | `--id-map` | `old_id,new_id` 形式のID対照CSV（名称変更があるノードの突き合わせ用） | なし |
+| `--mode` | `auto`（同じシステム同士なら世代比較）/ `same`（世代比較）/ `cross`（移行比較: 末尾ユニット名で照合） | `auto` |
 | `--out` | 差分レポート出力ディレクトリ | 必須 |
 
 ### `gui` オプション

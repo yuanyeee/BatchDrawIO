@@ -109,6 +109,37 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         st, _, _ = self._req("GET", "/api/graph/nested?root_id=NOPE")
         self.assertEqual(st, 404)
 
+    def test_workspaces_previous_and_cross_window_diff(self) -> None:
+        # Two windows hold different data at the same time
+        self._json("POST", "/api/load-sample?ws=winA", {"sample": "aauto"})
+        self._json("POST", "/api/load-sample?ws=winB", {"sample": "jp1"})
+        a = self._json("GET", "/api/graph/summary?ws=winA")["summary"]
+        b = self._json("GET", "/api/graph/summary?ws=winB")["summary"]
+        self.assertEqual((a["source_system"], b["source_system"]), ("aauto", "jp1"))
+        ids = {w["id"] for w in self._json("GET", "/api/workspaces")["workspaces"]}
+        self.assertTrue({"winA", "winB"} <= ids)
+        bad = self._json("GET", "/api/graph/summary?ws=../evil")  # unsafe ids fall back to "main"
+        self.assertIn("loaded", bad)
+
+        # Window-to-window diff across systems: migration (cross) mode, no colored view
+        cross = self._json("POST", "/api/diff?ws=winA", {
+            "old": {"mode": "current"}, "new": {"mode": "workspace", "ws": "winB"},
+        })
+        self.assertEqual(cross["mode"], "cross")
+        self.assertNotIn("overlay_ws", cross)
+
+        # Reload the same system in a window: "previous" gives a generation diff with a colored view
+        self._json("POST", "/api/load-sample?ws=winA", {"sample": "aauto"})
+        gen = self._json("POST", "/api/diff?ws=winA", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
+        self.assertEqual(gen["mode"], "same")
+        self.assertEqual(gen["summary"]["changed_nodes_count"], 0)
+        self.assertIn("csv_download", gen["report_files"])
+        nested = self._json("GET", f"/api/graph/nested?ws={gen['overlay_ws']}")
+        self.assertEqual({n["metadata"]["diff_status"] for n in nested["nodes"]}, {"same"})
+
+        st, _, _ = self._req("POST", "/api/diff?ws=winB", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
+        self.assertEqual(st, 400)  # winB was loaded only once
+
     def test_impact_follows_net_level_dependencies_and_nested_focus(self) -> None:
         # A-AUTO links nets (NET_NIGHT_ACCT -> NET_MONTH_RPT), not jobs: a job must inherit them.
         self._json("POST", "/api/load-sample", {"sample": "aauto"})

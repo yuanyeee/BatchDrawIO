@@ -51,23 +51,50 @@ class GuiState:
         self.default_out_dir = (self.work_dir / "outputs").resolve()
         self.default_out_dir.mkdir(parents=True, exist_ok=True)
 
-        self.graph: Optional[JobGraph] = None
-        self.source_label: str = ""
-        self.l2_cache: dict[tuple[str, bool, bool], dict[str, Any]] = {}
+        # One loaded graph per workspace (= browser window); "prev" keeps the one it replaced
+        # so a window can diff its latest load against the previous one.
+        self.workspaces: dict[str, dict[str, Any]] = {}
+        self.l2_cache: dict[tuple[Any, ...], dict[str, Any]] = {}  # keys start with the workspace id
         self.jobs: dict[str, ConvertJob] = {}
         self.allowed_dirs: set[Path] = {self.uploads_dir, self.default_out_dir}
         if self.samples_dir.exists():
             self.allowed_dirs.add(self.samples_dir.resolve())
 
-    def set_graph(self, graph: JobGraph, source_label: str) -> None:
+    def set_graph(self, graph: JobGraph, source_label: str, ws: str = "main") -> None:
         with self.lock:
-            self.graph = graph
-            self.source_label = source_label
-            self.l2_cache.clear()
+            cur = self.workspaces.get(ws) or {}
+            self.workspaces[ws] = {
+                "graph": graph,
+                "label": source_label,
+                "prev": cur.get("graph"),
+                "prev_label": cur.get("label", ""),
+            }
+            self.l2_cache = {k: v for k, v in self.l2_cache.items() if k[0] != ws}
 
-    def get_graph(self) -> tuple[Optional[JobGraph], str]:
+    def get_graph(self, ws: str = "main") -> tuple[Optional[JobGraph], str]:
         with self.lock:
-            return self.graph, self.source_label
+            cur = self.workspaces.get(ws) or {}
+            return cur.get("graph"), cur.get("label", "")
+
+    def get_previous(self, ws: str = "main") -> tuple[Optional[JobGraph], str]:
+        with self.lock:
+            cur = self.workspaces.get(ws) or {}
+            return cur.get("prev"), cur.get("prev_label", "")
+
+    def list_workspaces(self) -> list[dict[str, Any]]:
+        with self.lock:
+            return [
+                {
+                    "id": ws,
+                    "label": w["label"],
+                    "source_system": w["graph"].source_system,
+                    "total_nodes": len(w["graph"].nodes),
+                    "has_prev": w.get("prev") is not None,
+                    "prev_label": w.get("prev_label", ""),
+                }
+                for ws, w in self.workspaces.items()
+                if w.get("graph") is not None
+            ]
 
     def register_allowed_dir(self, path: str | Path) -> Path:
         resolved = Path(path).resolve()

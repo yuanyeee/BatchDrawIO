@@ -8,6 +8,7 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -18,7 +19,7 @@ from typing import Any, Optional
 from urllib.parse import quote
 
 from batchdrawio import __version__
-from batchdrawio.diff import compare_graphs, load_id_map, write_diff_report
+from batchdrawio.diff import build_diff_overlay, compare_graphs, load_id_map, write_diff_report
 from batchdrawio.encoding_utils import read_text_safe
 from batchdrawio.gui.state import GuiState
 from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, LEAF_NODE_TYPES, NodeType
@@ -905,6 +906,9 @@ def _graph_summary_payload(graph: JobGraph, source_label: str) -> dict[str, Any]
     return s
 
 
+_WS_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+
 def handle_api(
     method: str,
     path: str,
@@ -919,6 +923,11 @@ def handle_api(
             body = json.loads(body_bytes.decode("utf-8"))
         except Exception as exc:
             return _json_resp(400, {"error": f"JSON形式が不正です: {exc}"})
+
+    # Each browser window works on its own workspace (?ws=...); untrusted, so keep it to a safe token.
+    ws = query.get("ws", ["main"])[0]
+    if not _WS_RE.fullmatch(ws):
+        ws = "main"
 
     try:
         if method == "GET" and path == "/api/health":
@@ -991,7 +1000,7 @@ def handle_api(
         if method == "POST" and path == "/api/load-sample":
             sample_name = str(body.get("sample") or "")
             graph, label, sample_paths = _load_sample_graph(sample_name, state)
-            state.set_graph(graph, label)
+            state.set_graph(graph, label, ws)
             return _json_resp(200, {
                 "summary": _graph_summary_payload(graph, label),
                 "sample_paths": sample_paths,
@@ -1009,7 +1018,7 @@ def handle_api(
                 encoding=str(body.get("encoding") or "auto"),
             )
             label = f"{source}: {Path(input_path).name}"
-            state.set_graph(graph, label)
+            state.set_graph(graph, label, ws)
             return _json_resp(200, {"summary": _graph_summary_payload(graph, label)})
 
         if method == "POST" and path == "/api/convert":
@@ -1037,7 +1046,7 @@ def handle_api(
                         include_old_master=bool(body.get("include_old_master", True)),
                     )
                     label = f"{source}: {Path(input_path).name}"
-                    state.set_graph(graph, label)
+                    state.set_graph(graph, label, ws)
                     s = _graph_summary_payload(graph, label)
                     job.summary = s
                     job.logs.append(
@@ -1101,13 +1110,13 @@ def handle_api(
             return _json_resp(200, job.to_dict())
 
         if method == "GET" and path == "/api/graph/summary":
-            graph, label = state.get_graph()
+            graph, label = state.get_graph(ws)
             if graph is None:
                 return _json_resp(200, {"loaded": False})
             return _json_resp(200, {"loaded": True, "summary": _graph_summary_payload(graph, label)})
 
         if method == "GET" and path == "/api/graph/tree":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             orphans = set(graph.detect_orphan_jobs())
@@ -1195,7 +1204,7 @@ def handle_api(
             return _json_resp(200, {"mode": "search", "items": matched})
 
         if method == "GET" and path == "/api/graph/node":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             nid = query.get("id", [""])[0]
@@ -1208,20 +1217,20 @@ def handle_api(
             return _json_resp(200, data)
 
         if method == "GET" and path == "/api/graph/l1":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
             return _json_resp(200, _build_l1_payload(graph, hide_deprecated=hide_dep))
 
         if method == "GET" and path == "/api/graph/l2":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             net_id = query.get("net_id", [""])[0]
             hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
             hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
-            cache_key = (net_id, hide_rec, hide_dep)
+            cache_key = (ws, net_id, hide_rec, hide_dep)
             with state.lock:
                 cached = state.l2_cache.get(cache_key)
             if cached is not None:
@@ -1232,7 +1241,7 @@ def handle_api(
             return _json_resp(200, payload)
 
         if method == "GET" and path == "/api/graph/nested":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             root_id = query.get("root_id", [""])[0] or None
@@ -1240,7 +1249,7 @@ def handle_api(
                 return _json_resp(404, {"error": f"ノードが見つかりません: {root_id}"})
             hide_rec = query.get("hide_recovery", ["0"])[0] in {"1", "true", "yes"}
             hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
-            cache_key = (f"__nested__:{root_id or ''}", hide_rec, hide_dep)
+            cache_key = (ws, f"__nested__:{root_id or ''}", hide_rec, hide_dep)
             with state.lock:
                 cached = state.l2_cache.get(cache_key)
             if cached is not None:
@@ -1251,7 +1260,7 @@ def handle_api(
             return _json_resp(200, payload)
 
         if method == "GET" and path == "/api/graph/impact":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             nid = query.get("node_id", [""])[0]
@@ -1259,7 +1268,7 @@ def handle_api(
             return _json_resp(200, _compute_impact(graph, nid, direction))
 
         if method == "GET" and path == "/api/graph/focus":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             nid = query.get("node_id", [""])[0]
@@ -1270,30 +1279,51 @@ def handle_api(
             hide_dep = query.get("hide_deprecated", ["0"])[0] in {"1", "true", "yes"}
             return _json_resp(200, _build_focus_payload(graph, nid, direction, mode, net_id=net_id, hide_recovery=hide_rec, hide_deprecated=hide_dep))
 
+        if method == "GET" and path == "/api/workspaces":
+            return _json_resp(200, {"current": ws, "workspaces": state.list_workspaces()})
+
         if method == "POST" and path == "/api/diff":
-            def resolve_side(side: dict[str, Any]) -> JobGraph:
+            def resolve_side(side: dict[str, Any]) -> tuple[JobGraph, str]:
                 mode = side.get("mode", "file")
                 if mode == "current":
-                    cur_g, _ = state.get_graph()
+                    cur_g, cur_label = state.get_graph(ws)
                     if cur_g is None:
                         raise ValueError("現在読み込まれているグラフがありません")
-                    return cur_g
+                    return cur_g, cur_label
+                if mode == "workspace":
+                    other = str(side.get("ws") or "")
+                    ws_g, ws_label = state.get_graph(other if _WS_RE.fullmatch(other) else "")
+                    if ws_g is None:
+                        raise ValueError(f"ウィンドウ {other} にはデータが読み込まれていません")
+                    return ws_g, ws_label
+                if mode == "previous":
+                    prev_g, prev_label = state.get_previous(ws)
+                    if prev_g is None:
+                        raise ValueError("このウィンドウには前回読込分がありません（2回目の読込後に使えます）")
+                    return prev_g, f"前回: {prev_label}"
                 if mode == "sample":
-                    g, _, _ = _load_sample_graph(str(side.get("sample") or "aauto"), state)
-                    return g
+                    g, label, _ = _load_sample_graph(str(side.get("sample") or "aauto"), state)
+                    return g, label
+                input_path = str(side.get("input") or "")
                 return _parse_source(
                     source=str(side.get("source") or "ir"),
-                    input_path=str(side.get("input") or ""),
+                    input_path=input_path,
                     jobs_path=side.get("jobs"),
                     sheet_name=side.get("sheet"),
                     encoding=str(side.get("encoding") or "auto"),
-                )
+                ), Path(input_path).name
 
-            old_g = resolve_side(body.get("old") or {})
-            new_g = resolve_side(body.get("new") or {})
+            old_g, old_label = resolve_side(body.get("old") or {})
+            new_g, new_label = resolve_side(body.get("new") or {})
             id_map = load_id_map(body.get("id_map") or None)
-            result = compare_graphs(old_g, new_g, id_map=id_map)
+            diff_mode = str(body.get("mode") or "auto")
+            result = compare_graphs(old_g, new_g, id_map=id_map, mode=diff_mode if diff_mode in {"auto", "same", "cross"} else "auto")
             resp = result.to_dict()
+            if result.mode == "same":
+                # The colored diff view lives in its own workspace so it can open in a new window.
+                overlay_ws = f"diff-{uuid.uuid4().hex[:8]}"
+                state.set_graph(build_diff_overlay(old_g, new_g, result), f"差分: {old_label} → {new_label}", overlay_ws)
+                resp["overlay_ws"] = overlay_ws
 
             out_dir_raw = str(body.get("out_dir") or "").strip()
             out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"diff_{uuid.uuid4().hex[:6]}")
@@ -1306,10 +1336,13 @@ def handle_api(
                 "md_download": f"/api/download?path={quote(str(md_path))}",
                 "json_download": f"/api/download?path={quote(str(json_path))}",
             }
+            csv_path = out_dir / "diff_changes.csv"
+            if csv_path.exists():
+                resp["report_files"]["csv_download"] = f"/api/download?path={quote(str(csv_path))}"
             return _json_resp(200, resp)
 
         if method == "GET" and path == "/api/da/preview":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             warnings_only = query.get("warnings_only", ["0"])[0] in {"1", "true", "yes"}
@@ -1329,7 +1362,7 @@ def handle_api(
             })
 
         if method == "POST" and path == "/api/da/export":
-            graph, _ = state.get_graph()
+            graph, _ = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
             out_dir_raw = str(body.get("out_dir") or "").strip()
@@ -1387,5 +1420,7 @@ def handle_api(
         return _json_resp(404, {"error": str(exc)})
     except KeyError as exc:
         return _json_resp(404, {"error": str(exc)})
+    except ValueError as exc:  # bad input from the user (missing data, wrong file, ...)
+        return _json_resp(400, {"error": str(exc)})
     except Exception as exc:
         return _json_resp(500, {"error": str(exc)})

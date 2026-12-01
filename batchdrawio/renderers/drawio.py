@@ -1442,6 +1442,19 @@ def compute_nested_layout(
     }
 
 
+# Generation-diff colors (later style keys win in draw.io): added / removed / changed / moved.
+DIFF_STYLES = {
+    "added": "fillColor=#d5f5e3;strokeColor=#1e8449;strokeWidth=2;",
+    "removed": "fillColor=#fadbd8;strokeColor=#c0392b;strokeWidth=2;dashed=1;fontColor=#922b21;",
+    "changed": "fillColor=#fdebd0;strokeColor=#d35400;strokeWidth=2;",
+    "moved": "fillColor=#d6eaf8;strokeColor=#1f618d;strokeWidth=2;",
+}
+DIFF_EDGE_STYLES = {
+    "added": "strokeColor=#1e8449;strokeWidth=2;dashed=0;",
+    "removed": "strokeColor=#c0392b;strokeWidth=2;dashed=1;",
+}
+
+
 def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
     """One page holding the whole hierarchy: GROUP > NET > (sub NET) > JOB as nested swimlanes."""
     diagram, root = _new_diagram("Nested_Overview", "page_nested_overview")
@@ -1455,6 +1468,7 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
                 style = style.replace("fillColor=#f0f4f8;strokeColor=#4a6fa5;", "fillColor=#e1d5e7;strokeColor=#9673a6;")
         else:
             style = _node_style(n.node_type, deprecated=b["deprecated"])
+        style += DIFF_STYLES.get(str(n.metadata.get("diff_status")), "")
         parent = _safe_id("nest", b["parent_id"]) if b["parent_id"] else "1"
         _add_vertex(
             root, _safe_id("nest", n.id), b["label_html"], b["rel_x"], b["rel_y"], b["width"], b["height"],
@@ -1468,7 +1482,8 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
             _safe_id("nedge", f"{idx}_{e.source_id}_{e.target_id}"),
             _safe_id("nest", e.source_id),
             _safe_id("nest", e.target_id),
-            _edge_style(e.edge_type, port_style=r["port_style"], deprecated=r["deprecated"]),
+            _edge_style(e.edge_type, port_style=r["port_style"], deprecated=r["deprecated"])
+            + DIFF_EDGE_STYLES.get(str(e.metadata.get("diff_status")), ""),
             label=e.label,
             parent="1",
             waypoints=r["waypoints"],

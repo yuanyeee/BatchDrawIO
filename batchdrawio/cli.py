@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from batchdrawio.diff import compare_graphs, load_id_map, write_diff_report
+from batchdrawio.diff import build_diff_overlay, compare_graphs, load_id_map, write_diff_report
 from batchdrawio.encoding_utils import read_text_safe
 from batchdrawio.ir import JobGraph
 from batchdrawio.parsers import parse_aauto_csv, parse_jp1_da, parse_jp1_file
@@ -83,9 +83,18 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     old_graph = JobGraph.from_json(read_text_safe(args.old, encoding="utf-8"))
     new_graph = JobGraph.from_json(read_text_safe(args.new, encoding="utf-8"))
     id_map = load_id_map(args.id_map)
-    result = compare_graphs(old_graph, new_graph, id_map=id_map)
+    result = compare_graphs(old_graph, new_graph, id_map=id_map, mode=args.mode)
     md_path, json_path = write_diff_report(result, args.out)
-    print(f"[Diff] {md_path} / {json_path}")
+    print(f"[Diff] mode={result.mode} {md_path} / {json_path}")
+    if result.mode == "same":
+        # Same-system generations: one nested page colored by added / removed / changed / moved.
+        overlay = build_diff_overlay(old_graph, new_graph, result)
+        diagram = render_drawio(overlay, args.out, split_by="nested")[0]
+        diff_page = Path(args.out) / "diff_overview.drawio"
+        diagram.replace(diff_page)
+        diagram.parent.rmdir()
+        print(f"[Diff] {diff_page}")
+        print(f"[Diff Summary] changed_nodes={len(result.changed_nodes)} moved_nodes={len(result.moved_nodes)}")
     print(
         f"[Diff Summary] matched_nodes={result.matched_nodes} added_nodes={len(result.added_nodes)} "
         f"removed_nodes={len(result.removed_nodes)} matched_edges={result.matched_edges} "
@@ -240,6 +249,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--old", required=True, help="旧環境 ir.json")
     p_diff.add_argument("--new", required=True, help="新環境 ir.json")
     p_diff.add_argument("--id-map", default=None, help="old_id,new_id 対照CSV")
+    p_diff.add_argument(
+        "--mode", choices=["auto", "same", "cross"], default="auto",
+        help="比較方式（auto: 同じシステム同士なら same=世代比較、異なれば cross=移行比較）",
+    )
     p_diff.add_argument("--out", required=True, help="差分レポート出力ディレクトリ")
     p_diff.set_defaults(func=_cmd_diff)
 

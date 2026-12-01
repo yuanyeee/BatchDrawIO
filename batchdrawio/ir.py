@@ -67,14 +67,18 @@ class JobEdge:
     target_id: str
     edge_type: EdgeType = EdgeType.NORMAL
     label: str = ""
+    metadata: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out = {
             "source_id": self.source_id,
             "target_id": self.target_id,
             "edge_type": self.edge_type.value,
             "label": self.label,
         }
+        if self.metadata:
+            out["metadata"] = self.metadata
+        return out
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "JobEdge":
@@ -83,6 +87,7 @@ class JobEdge:
             target_id=data["target_id"],
             edge_type=EdgeType(data.get("edge_type", EdgeType.NORMAL.value)),
             label=data.get("label", ""),
+            metadata=dict(data.get("metadata") or {}),
         )
 
 

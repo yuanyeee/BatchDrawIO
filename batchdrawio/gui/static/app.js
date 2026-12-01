@@ -10,6 +10,11 @@
     AUTH_TOKEN = sessionStorage.getItem("batchdrawio_token") || "";
   }
 
+  // Each window owns a workspace on the local server (?ws=...), so several datasets can be open at once.
+  const URL_PARAMS = new URLSearchParams(location.search);
+  const WS = /^[A-Za-z0-9_-]{1,40}$/.test(URL_PARAMS.get("ws") || "") ? URL_PARAMS.get("ws") : "main";
+  const SYNC = "BroadcastChannel" in window ? new BroadcastChannel("batchdrawio-sync") : null;
+
   let HAS_TKINTER = false;
   let CURRENT_OUT_DIR = "";
   let CURRENT_SOURCE_SYSTEM = "";
@@ -29,7 +34,8 @@
     if (opts.body && !(opts.body instanceof FormData) && !headers["Content-Type"]) {
       headers["Content-Type"] = "application/json";
     }
-    const resp = await fetch(url, Object.assign({}, opts, { headers }));
+    const wsUrl = `${url}${url.includes("?") ? "&" : "?"}ws=${encodeURIComponent(WS)}`;
+    const resp = await fetch(wsUrl, Object.assign({}, opts, { headers }));
     const ctype = resp.headers.get("Content-Type") || "";
     const data = ctype.includes("application/json") ? await resp.json() : await resp.text();
     if (!resp.ok) {
@@ -43,6 +49,32 @@
     return `${rawUrl}${sep}token=${encodeURIComponent(AUTH_TOKEN)}`;
   }
 
+  function openWorkspaceWindow(ws, extra = "") {
+    // The token rides in the hash exactly like the first launch; the new window keeps it in its own sessionStorage.
+    return window.open(`/?ws=${encodeURIComponent(ws)}${extra}#token=${encodeURIComponent(AUTH_TOKEN)}`, "_blank");
+  }
+
+  async function refreshDiffWorkspaceOptions() {
+    let list = [];
+    try { list = (await apiFetch("/api/workspaces")).workspaces || []; } catch { return; }
+    const cur = list.find((w) => w.id === WS);
+    for (const sel of ["#diffOldMode", "#diffNewMode"]) {
+      const box = $(sel);
+      const keep = box.value;
+      box.querySelectorAll("option[data-dynamic]").forEach((o) => o.remove());
+      const add = (value, text) => {
+        const o = document.createElement("option");
+        o.value = value; o.textContent = text; o.dataset.dynamic = "1";
+        box.appendChild(o);
+      };
+      if (cur && cur.has_prev) add("previous", `このウィンドウの前回読込分（${cur.prev_label}）`);
+      for (const w of list) {
+        if (w.id !== WS) add(`ws:${w.id}`, `別ウィンドウ: ${w.label}`);
+      }
+      if ([...box.options].some((o) => o.value === keep)) box.value = keep;
+    }
+  }
+
   function switchTab(tabName) {
     $$(".tab-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === tabName));
     $$(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${tabName}`));
@@ -51,6 +83,9 @@
     }
     if (tabName === "da") {
       refreshDaPreview();
+    }
+    if (tabName === "diff") {
+      refreshDiffWorkspaceOptions();
     }
   }
 
@@ -77,6 +112,7 @@
     const nets = summary.nodes_by_type?.net || 0;
     const jobs = (summary.nodes_by_type?.job || 0) + (summary.nodes_by_type?.condition || 0) + (summary.nodes_by_type?.recovery || 0);
     badge.textContent = `${summary.source_label || summary.source_system} (${nets} Nets / ${jobs} Jobs)`;
+    document.title = `BatchDrawIO - ${summary.source_label || summary.source_system}`;
     badge.className = "badge badge-ok";
     $("#goExplorerBtn").disabled = false;
   }
@@ -482,8 +518,18 @@
     await applyImpactIfActive();
   }
 
+  async function focusNodeFromOtherWindow(nodeId) {
+    let info;
+    try { info = await apiFetch(`/api/graph/node?id=${encodeURIComponent(nodeId)}`); } catch { return; }  // not in this window's data
+    if (!$("#tab-explorer").classList.contains("active")) return;
+    if (CURRENT_VIEW.mode === "nested" && !isInNestedView(nodeId)) await showNested(null);
+    else if (CURRENT_VIEW.mode === "l2" && info.owning_net_id && info.owning_net_id !== CURRENT_VIEW.netId) await showL2(info.owning_net_id);
+    await selectNode(nodeId, { center: true, fromSync: true });
+  }
+
   async function selectNode(nodeId, opts = {}) {
     CURRENT_NODE_ID = nodeId;
+    if (SYNC && !opts.fromSync && $("#chkSyncSelect")?.checked) SYNC.postMessage({ ws: WS, nodeId });
     $$("#treeContainer .tree-row").forEach((r) => r.classList.toggle("selected", r.dataset.treeId === nodeId));
     const detail = await apiFetch(`/api/graph/node?id=${encodeURIComponent(nodeId)}`);
     const body = $("#nodeDetailBody");
@@ -801,6 +847,8 @@
     const val = $(`#${prefix}Mode`).value;
     if (val.startsWith("sample:")) return { mode: "sample", sample: val.split(":")[1] };
     if (val === "current") return { mode: "current" };
+    if (val === "previous") return { mode: "previous" };
+    if (val.startsWith("ws:")) return { mode: "workspace", ws: val.slice(3) };
     return {
       mode: "file",
       source: $(`#${prefix}Source`).value,
@@ -817,6 +865,7 @@
           old: buildDiffSide("diffOld"),
           new: buildDiffSide("diffNew"),
           id_map: $("#diffIdMapPath").value.trim() || null,
+          mode: $("#diffCompareMode").value,
         }),
       });
       LAST_DIFF = res;
@@ -826,6 +875,9 @@
         <div class="kpi-card kpi-ok"><div>一致ノード</div><div class="kpi-num">${s.matched_nodes}</div></div>
         <div class="kpi-card"><div>追加ノード (Newのみ)</div><div class="kpi-num">${s.added_nodes_count}</div></div>
         <div class="kpi-card ${s.removed_nodes_count ? "kpi-danger" : ""}"><div>欠落ノード (Oldのみ)</div><div class="kpi-num">${s.removed_nodes_count}</div></div>
+        ${res.mode === "same" ? `
+        <div class="kpi-card ${s.changed_nodes_count ? "kpi-warn" : ""}"><div>変更ノード (属性)</div><div class="kpi-num">${s.changed_nodes_count}</div></div>
+        <div class="kpi-card"><div>移動ノード (所属)</div><div class="kpi-num">${s.moved_nodes_count}</div></div>` : ""}
         <div class="kpi-card kpi-ok"><div>一致エッジ</div><div class="kpi-num">${s.matched_edges}</div></div>
         <div class="kpi-card"><div>追加エッジ (Newのみ)</div><div class="kpi-num">${s.added_edges_count}</div></div>
         <div class="kpi-card ${s.removed_edges_count ? "kpi-danger" : ""}"><div>欠落エッジ (Oldのみ)</div><div class="kpi-num">${s.removed_edges_count}</div></div>
@@ -843,7 +895,22 @@
         a2.textContent = "diff_report.json";
         dl.appendChild(a1);
         dl.appendChild(a2);
+        if (res.report_files.csv_download) {
+          const a3 = document.createElement("a");
+          a3.className = "out-pill";
+          a3.href = downloadUrl(res.report_files.csv_download);
+          a3.textContent = "変更一覧 diff_changes.csv（Excel用）";
+          dl.appendChild(a3);
+        }
       }
+      if (res.overlay_ws) {
+        const b = document.createElement("button");
+        b.className = "btn btn-sm btn-primary";
+        b.textContent = "差分を図で見る（新しいウィンドウ）";
+        b.addEventListener("click", () => openWorkspaceWindow(res.overlay_ws, "&view=nested"));
+        dl.appendChild(b);
+      }
+      $$("#diffTabs [data-same-only]").forEach((b) => { b.style.display = res.mode === "same" ? "" : "none"; });
       renderDiffTable("removed_edges");
     } catch (err) {
       alert("Diff実行エラー: " + err.message);
@@ -858,6 +925,21 @@
       b.classList.toggle("btn-outline", !act);
     });
     const wrap = $("#diffTableWrap");
+    if (viewKey === "changed_nodes" || viewKey === "moved_nodes") {
+      const list = LAST_DIFF[viewKey] || [];
+      if (!list.length) {
+        wrap.innerHTML = '<div class="empty-hint">該当する差分はありません。</div>';
+        return;
+      }
+      wrap.innerHTML = viewKey === "changed_nodes"
+        ? `<table class="data-table"><thead><tr><th>ユニット</th><th>項目</th><th>変更前</th><th>変更後</th></tr></thead><tbody>${
+          list.flatMap((c) => Object.entries(c.changes).map(([k, v]) => `<tr><td><code>${escapeHtml(c.id)}</code></td><td>${escapeHtml(k)}</td><td>${escapeHtml(v.old)}</td><td>${escapeHtml(v.new)}</td></tr>`)).join("")
+        }</tbody></table>`
+        : `<table class="data-table"><thead><tr><th>ユニット</th><th>移動前</th><th>移動後</th></tr></thead><tbody>${
+          list.map((m) => `<tr><td><code>${escapeHtml(m.new_id)}</code></td><td><code>${escapeHtml(m.old_parent || m.old_id)}</code></td><td><code>${escapeHtml(m.new_parent)}</code></td></tr>`).join("")
+        }</tbody></table>`;
+      return;
+    }
     if (viewKey.endsWith("edges")) {
       const list = LAST_DIFF[viewKey] || [];
       if (!list.length) {
@@ -1003,6 +1085,22 @@
     }
 
     $$(".tab-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
+    $("#newWindowBtn").addEventListener("click", () => openWorkspaceWindow(`w${Date.now().toString(36)}`));
+    if (SYNC) {
+      SYNC.onmessage = (ev) => {
+        const m = ev.data || {};
+        if (m.ws !== WS && m.nodeId && $("#chkSyncSelect")?.checked) focusNodeFromOtherWindow(m.nodeId);
+      };
+    }
+    try {
+      const st = await apiFetch("/api/graph/summary");
+      if (st.loaded) {
+        updateLoadedBadge(st.summary);
+        switchTab("explorer");
+        await refreshExplorerData();
+        if (URL_PARAMS.get("view") === "nested") await showNested(null);
+      }
+    } catch { /* empty workspace */ }
     $("#toggleConvertGuide").addEventListener("click", () => {
       const body = $("#convertGuideBanner .guide-banner-body");
       const hidden = body.style.display === "none";

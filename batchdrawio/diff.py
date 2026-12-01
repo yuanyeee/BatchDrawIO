@@ -1,16 +1,20 @@
-"""Topology diff engine between two JobGraph snapshots (e.g., A-AUTO vs JP1)."""
+"""Topology diff engine between two JobGraph snapshots.
+
+- cross mode (e.g. A-AUTO vs JP1): ids are matched on their last two path parts.
+- same mode (A-AUTO vs A-AUTO, JP1 vs JP1 generations): exact ids, plus changed and moved units.
+"""
 
 from __future__ import annotations
 
 import csv
 import io
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
 from batchdrawio.encoding_utils import read_text_safe
-from batchdrawio.ir import JobGraph, LEAF_NODE_TYPES, NodeType
+from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, LEAF_NODE_TYPES, NodeType
 
 
 @dataclass
@@ -21,17 +25,27 @@ class DiffResult:
     added_edges: list[tuple[str, str, str]]
     removed_edges: list[tuple[str, str, str]]
     matched_edges: int
+    mode: str = "cross"
+    # same mode only: {"id", "name", "node_type", "changes": {field: {"old", "new"}}}
+    changed_nodes: list[dict[str, Any]] = field(default_factory=list)
+    # same mode only: {"old_id", "new_id", "name", "old_parent", "new_parent"}
+    moved_nodes: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            "mode": self.mode,
             "summary": {
                 "matched_nodes": self.matched_nodes,
                 "added_nodes_count": len(self.added_nodes),
                 "removed_nodes_count": len(self.removed_nodes),
+                "changed_nodes_count": len(self.changed_nodes),
+                "moved_nodes_count": len(self.moved_nodes),
                 "matched_edges": self.matched_edges,
                 "added_edges_count": len(self.added_edges),
                 "removed_edges_count": len(self.removed_edges),
             },
+            "changed_nodes": self.changed_nodes,
+            "moved_nodes": self.moved_nodes,
             "added_nodes": self.added_nodes,
             "removed_nodes": self.removed_nodes,
             "added_edges": [
@@ -68,13 +82,103 @@ def _normalize_id(raw_id: str, id_map: dict[str, str]) -> str:
     return raw_id.strip("/")
 
 
+# Derived/explanatory fields that change whenever their source field changes (noise in a diff).
+_IGNORED_META = {"status_detail", "exec_class_desc", "ty_desc", "from_jcl_list", "jp1_path", "original_net_id"}
+
+
+def _flat_meta(node: JobNode) -> dict[str, str]:
+    out: dict[str, str] = {"name": node.name, "node_type": node.node_type.value}
+    for k, v in node.metadata.items():
+        if k in _IGNORED_META or v in (None, ""):
+            continue
+        if isinstance(v, dict):
+            for kk, vv in v.items():
+                if vv not in (None, ""):
+                    out[f"{k}.{kk}"] = json.dumps(vv, ensure_ascii=False) if isinstance(vv, (dict, list)) else str(vv)
+        elif isinstance(v, list):
+            out[k] = json.dumps(v, ensure_ascii=False)
+        else:
+            out[k] = str(v)
+    return out
+
+
+def _field_changes(old: JobNode, new: JobNode) -> dict[str, dict[str, str]]:
+    a, b = _flat_meta(old), _flat_meta(new)
+    return {k: {"old": a.get(k, ""), "new": b.get(k, "")} for k in sorted(a.keys() | b.keys()) if a.get(k, "") != b.get(k, "")}
+
+
+def _compare_same_system(old_graph: JobGraph, new_graph: JobGraph, mapping: dict[str, str]) -> DiffResult:
+    compare_types = LEAF_NODE_TYPES | {NodeType.NET}
+    old_nodes = {mapping.get(nid, nid): n for nid, n in old_graph.nodes.items() if n.node_type in compare_types}
+    new_nodes = {nid: n for nid, n in new_graph.nodes.items() if n.node_type in compare_types}
+    old_parent = {k: mapping.get(n.parent_id or "", n.parent_id or "") for k, n in old_nodes.items()}
+
+    added = set(new_nodes) - set(old_nodes)
+    removed = set(old_nodes) - set(new_nodes)
+
+    # A unit whose id changed only because it moved (JP1 path, A-AUTO NET/JOB) pairs up by name + type.
+    def by_key(ids: set[str], nodes: dict[str, JobNode]) -> dict[tuple[str, str], list[str]]:
+        out: dict[tuple[str, str], list[str]] = {}
+        for i in ids:
+            out.setdefault((nodes[i].name, nodes[i].node_type.value), []).append(i)
+        return out
+
+    old_to_new: dict[str, str] = {}
+    rem_by, add_by = by_key(removed, old_nodes), by_key(added, new_nodes)
+    for key, olds in rem_by.items():
+        news = add_by.get(key, [])
+        if len(olds) == 1 and len(news) == 1:
+            old_to_new[olds[0]] = news[0]
+    removed -= set(old_to_new)
+    added -= set(old_to_new.values())
+
+    moved: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    pairs = [(i, i) for i in sorted(set(old_nodes) & set(new_nodes))] + sorted(old_to_new.items())
+    for oid, nid in pairs:
+        o, n = old_nodes[oid], new_nodes[nid]
+        new_par = n.parent_id or ""
+        if oid != nid or old_parent[oid] != new_par:
+            moved.append({"old_id": oid, "new_id": nid, "name": n.name, "old_parent": old_parent[oid], "new_parent": new_par})
+        diffs = _field_changes(o, n)
+        if diffs:
+            changed.append({"id": nid, "name": n.name, "node_type": n.node_type.value, "changes": diffs})
+
+    def edge_key(e: JobEdge, ids: dict[str, str]) -> tuple[str, str, str]:
+        s_id, t_id = mapping.get(e.source_id, e.source_id), mapping.get(e.target_id, e.target_id)
+        return (ids.get(s_id, s_id), ids.get(t_id, t_id), e.edge_type.value)
+
+    old_edges = {edge_key(e, old_to_new) for e in old_graph.edges}
+    new_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in new_graph.edges}
+    return DiffResult(
+        added_nodes=sorted(added),
+        removed_nodes=sorted(removed),
+        matched_nodes=len(pairs),
+        added_edges=sorted(new_edges - old_edges),
+        removed_edges=sorted(old_edges - new_edges),
+        matched_edges=len(old_edges & new_edges),
+        mode="same",
+        changed_nodes=changed,
+        moved_nodes=moved,
+    )
+
+
 def compare_graphs(
     old_graph: JobGraph,
     new_graph: JobGraph,
     id_map: Optional[dict[str, str]] = None,
+    mode: str = "auto",
 ) -> DiffResult:
-    """Compare nodes and edges between old_graph and new_graph."""
+    """Compare nodes and edges between old_graph and new_graph.
+
+    mode "auto" picks "same" when both graphs come from the same source system, else "cross".
+    """
     mapping = id_map or {}
+    if mode == "auto":
+        same = old_graph.source_system == new_graph.source_system and old_graph.source_system != "unknown"
+        mode = "same" if same else "cross"
+    if mode == "same":
+        return _compare_same_system(old_graph, new_graph, mapping)
     compare_types = LEAF_NODE_TYPES | {NodeType.NET}
 
     old_nodes = {
@@ -113,6 +217,47 @@ def compare_graphs(
         removed_edges=sorted(old_edges - new_edges),
         matched_edges=len(old_edges & new_edges),
     )
+
+
+def build_diff_overlay(old_graph: JobGraph, new_graph: JobGraph, diff: DiffResult) -> JobGraph:
+    """New graph plus the removed units/edges of the old one, each tagged with metadata["diff_status"].
+
+    Status: added / removed / changed / moved / same. Only meaningful for a same-mode diff.
+    """
+    g = JobGraph.from_dict(new_graph.to_dict())
+    g.source_system = new_graph.source_system
+    g.metadata["diff"] = diff.to_dict()["summary"]
+    changed = {c["id"]: c for c in diff.changed_nodes}
+    moved = {m["new_id"]: m for m in diff.moved_nodes}
+    added = set(diff.added_nodes)
+    for nid, n in g.nodes.items():
+        status = "added" if nid in added else "moved" if nid in moved else "changed" if nid in changed else "same"
+        n.metadata["diff_status"] = status
+        if nid in changed:
+            n.metadata["diff_changes"] = "; ".join(
+                f"{k}: {v['old']} → {v['new']}" for k, v in changed[nid]["changes"].items()
+            )
+        if nid in moved:
+            n.metadata["diff_moved_from"] = moved[nid]["old_parent"] or moved[nid]["old_id"]
+
+    def add_removed(oid: str) -> None:
+        cur: Optional[str] = oid
+        while cur and cur not in g.nodes and cur in old_graph.nodes:  # bring missing containers along
+            src = old_graph.nodes[cur]
+            node = JobNode.from_dict(src.to_dict())
+            node.metadata["diff_status"] = "removed"
+            g.add_node(node)
+            cur = src.parent_id
+
+    for oid in diff.removed_nodes:
+        add_removed(oid)
+    added_edges = set(diff.added_edges)
+    for e in g.edges:
+        e.metadata["diff_status"] = "added" if (e.source_id, e.target_id, e.edge_type.value) in added_edges else "same"
+    for s_id, t_id, et in diff.removed_edges:
+        if s_id in g.nodes and t_id in g.nodes:
+            g.edges.append(JobEdge(s_id, t_id, EdgeType(et), metadata={"diff_status": "removed"}))
+    return g
 
 
 def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path]:
@@ -169,6 +314,33 @@ def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path
         for s, t, et in diff.added_edges:
             md_lines.append(f"| `{s}` | `{t}` | `{et}` |")
         md_lines.append("")
+
+    if diff.mode == "same":
+        md_lines[7:7] = [  # right after the node counts in the summary
+            f"- **変更ノード数（属性変更）**: {len(diff.changed_nodes)}",
+            f"- **移動ノード数（所属変更）**: {len(diff.moved_nodes)}",
+        ]
+        if diff.moved_nodes:
+            md_lines.extend(["## 移動ノード（所属グループ／ネットの変更）", "", "| ユニット | 移動前 | 移動後 |", "| :--- | :--- | :--- |"])
+            for m in diff.moved_nodes:
+                md_lines.append(f"| `{m['new_id']}` | `{m['old_parent'] or m['old_id']}` | `{m['new_parent']}` |")
+            md_lines.append("")
+        if diff.changed_nodes:
+            md_lines.extend(["## 変更ノード（属性の変更）", "", "| ユニット | 項目 | 変更前 | 変更後 |", "| :--- | :--- | :--- | :--- |"])
+            for c in diff.changed_nodes:
+                for k, v in c["changes"].items():
+                    md_lines.append(f"| `{c['id']}` | {k} | {v['old']} | {v['new']} |")
+            md_lines.append("")
+        # Flat change list for Excel / Google Sheets reviewers (BOM so Excel reads it as UTF-8).
+        rows = [["種別", "ID", "項目", "変更前", "変更後"]]
+        rows += [["追加", nid, "", "", ""] for nid in diff.added_nodes]
+        rows += [["削除", nid, "", "", ""] for nid in diff.removed_nodes]
+        rows += [["移動", m["new_id"], "所属", m["old_parent"] or m["old_id"], m["new_parent"]] for m in diff.moved_nodes]
+        rows += [["変更", c["id"], k, v["old"], v["new"]] for c in diff.changed_nodes for k, v in c["changes"].items()]
+        rows += [["エッジ追加", f"{s_id} -> {t_id}", et, "", ""] for s_id, t_id, et in diff.added_edges]
+        rows += [["エッジ削除", f"{s_id} -> {t_id}", et, "", ""] for s_id, t_id, et in diff.removed_edges]
+        with (dest / "diff_changes.csv").open("w", encoding="utf-8-sig", newline="") as fh:
+            csv.writer(fh).writerows(rows)
 
     md_path = dest / "diff_report.md"
     md_path.write_text("\n".join(md_lines), encoding="utf-8")

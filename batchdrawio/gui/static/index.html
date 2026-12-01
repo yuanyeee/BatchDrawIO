@@ -21,6 +21,7 @@
     </nav>
     <div class="status-area">
       <span id="loadedBadge" class="badge badge-muted">データ未読込</span>
+      <button id="newWindowBtn" class="btn btn-sm btn-outline" title="別のデータを並べて見るための新しいウィンドウを開きます（Diffタブで相互比較できます）">＋新しいウィンドウ</button>
       <button id="quickSampleBtn" class="btn btn-sm btn-outline" title="同梱サンプルを即座に読み込みます">サンプルで試す</button>
     </div>
   </header>
@@ -256,6 +257,7 @@
               <button id="btnZoom100" class="btn btn-sm btn-outline">100%</button>
               <button id="btnZoomFit" class="btn btn-sm btn-outline">全体Fit</button>
               <button id="btnToggleMermaid" class="btn btn-sm btn-outline">Mermaid表示</button>
+              <label class="inline-chk" title="他のウィンドウでジョブを選ぶと、このウィンドウでも同じジョブを選択して中央に表示します"><input type="checkbox" id="chkSyncSelect" checked /> 他ウィンドウと連動</label>
             </div>
           </div>
 
@@ -271,6 +273,7 @@
               <span class="leg-item"><i class="dot dot-cond"></i>監視/判定</span>
               <span class="leg-item"><i class="dot dot-ext"></i>外部参照</span>
               <span class="leg-item"><i class="dot dot-old"></i>旧マスタ/削除まち</span>
+              <span class="leg-tip">差分: <strong style="color:#1e8449;">追加=緑</strong> / <strong style="color:#c0392b;">削除=赤破線</strong> / <strong style="color:#d35400;">変更=橙</strong> / <strong style="color:#1f618d;">移動=青</strong></span>
               <span class="leg-tip">影響範囲: <strong style="color:#1d4ed8;">選択=青</strong> / <strong style="color:#d97706;">上流=橙</strong> / <strong style="color:#dc2626;">下流=赤</strong> / <strong style="color:#7c3aed;">双方向=紫</strong></span>
               <span class="leg-tip">※ どこでもドラッグ移動 / 矢印キー移動 / ホイール拡大縮小 / ダブルクリックで詳細</span>
             </div>
@@ -299,7 +302,7 @@
     <!-- TAB 3: MIGRATION DIFF -->
     <section id="tab-diff" class="tab-panel">
       <div class="card">
-        <h2 class="card-title">新旧トポロジーDiff検証（A-AUTO ⇔ JP1）</h2>
+        <h2 class="card-title">新旧トポロジーDiff検証（A-AUTO ⇔ JP1 / 世代比較: A-AUTO ⇔ A-AUTO・JP1 ⇔ JP1）</h2>
         <div class="grid-2">
           <div class="subcard">
             <h3>Old側（移行元）</h3>
@@ -349,6 +352,14 @@
               <label class="btn btn-sm btn-outline file-pick-btn">選択<input type="file" id="fileDiffMap" hidden /></label>
             </div>
           </div>
+          <div class="form-group">
+            <label>比較方式</label>
+            <select id="diffCompareMode">
+              <option value="auto" selected>自動（同じシステム同士なら世代比較）</option>
+              <option value="same">世代比較（ID完全一致・変更／移動も検出）</option>
+              <option value="cross">移行比較（末尾ユニット名で照合）</option>
+            </select>
+          </div>
           <div class="form-group flex-end">
             <button id="runDiffBtn" class="btn btn-primary">新旧トポロジーDiffを実行</button>
           </div>
@@ -364,6 +375,8 @@
               <button class="btn btn-sm btn-outline" data-diffview="added_edges">追加エッジ (Newのみ)</button>
               <button class="btn btn-sm btn-outline" data-diffview="removed_nodes">欠落ノード</button>
               <button class="btn btn-sm btn-outline" data-diffview="added_nodes">追加ノード</button>
+              <button class="btn btn-sm btn-outline" data-diffview="changed_nodes" data-same-only style="display:none;">変更ノード</button>
+              <button class="btn btn-sm btn-outline" data-diffview="moved_nodes" data-same-only style="display:none;">移動ノード</button>
             </div>
             <div class="btn-group" id="diffDownloads"></div>
           </div>

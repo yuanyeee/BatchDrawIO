@@ -276,6 +276,58 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             self.assertTrue(md_path.exists())
             self.assertTrue(json_path.exists())
 
+    def test_same_system_generation_diff(self) -> None:
+        from batchdrawio.diff import build_diff_overlay
+        from tests.diff_fixtures import aauto_generations
+
+        old, new = aauto_generations()
+        d = compare_graphs(old, new)
+        self.assertEqual(d.mode, "same")
+        self.assertEqual(d.added_nodes, ["NET_MONTH_RPT/ARCHIVE"])
+        self.assertEqual(d.removed_nodes, ["NET_DAILY_SALES/REC_NOTIFY"])
+        self.assertEqual(
+            [(c["id"], c["changes"]) for c in d.changed_nodes],
+            [("NET_DAILY_SALES/CALC_SALES", {"command": {"old": old.nodes["NET_DAILY_SALES/CALC_SALES"].metadata.get("command", ""), "new": "calc_sales_v2.sh"}})],
+        )
+        self.assertEqual(
+            [(m["old_id"], m["new_id"], m["old_parent"], m["new_parent"]) for m in d.moved_nodes],
+            [("NET_MONTH_RPT/SEND_MAIL", "NET_NIGHT_ACCT/SEND_MAIL", "NET_MONTH_RPT", "NET_NIGHT_ACCT")],
+        )
+        # The moved job's own edge is renamed, not reported as removed + added
+        self.assertEqual(d.added_edges, [("NET_MONTH_RPT/GEN_PDF", "NET_MONTH_RPT/ARCHIVE", "normal")])
+        self.assertEqual([e[1] for e in d.removed_edges], ["NET_DAILY_SALES/REC_NOTIFY"])
+        # Cross-system comparison keeps its old behaviour unless forced
+        self.assertEqual(compare_graphs(old, new, mode="cross").mode, "cross")
+
+        overlay = build_diff_overlay(old, new, d)
+        status = {nid: n.metadata["diff_status"] for nid, n in overlay.nodes.items()}
+        self.assertEqual(status["NET_MONTH_RPT/ARCHIVE"], "added")
+        self.assertEqual(status["NET_DAILY_SALES/REC_NOTIFY"], "removed")
+        self.assertEqual(status["NET_DAILY_SALES/CALC_SALES"], "changed")
+        self.assertEqual(status["NET_NIGHT_ACCT/SEND_MAIL"], "moved")
+        self.assertEqual(status["NET_DAILY_SALES/IMPORT_POS"], "same")
+        edge_status = {(e.source_id, e.target_id): e.metadata["diff_status"] for e in overlay.edges}
+        self.assertEqual(edge_status[("NET_DAILY_SALES/CALC_SALES", "NET_DAILY_SALES/REC_NOTIFY")], "removed")
+        self.assertEqual(edge_status[("NET_MONTH_RPT/GEN_PDF", "NET_MONTH_RPT/ARCHIVE")], "added")
+        self.assertNotIn("metadata", new.edges[0].to_dict())  # ir.json stays unchanged for normal graphs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / "old.json").write_text(old.to_json(), encoding="utf-8")
+            (tmp_path / "new.json").write_text(new.to_json(), encoding="utf-8")
+            rc = cli_main(["diff", "--old", str(tmp_path / "old.json"), "--new", str(tmp_path / "new.json"), "--out", str(tmp_path / "d")])
+            self.assertEqual(rc, 0)
+            md = (tmp_path / "d" / "diff_report.md").read_text(encoding="utf-8")
+            self.assertIn("変更ノード数（属性変更）**: 1", md)
+            self.assertIn("calc_sales_v2.sh", md)
+            rows = (tmp_path / "d" / "diff_changes.csv").read_text(encoding="utf-8-sig").splitlines()
+            self.assertEqual(rows[0], "種別,ID,項目,変更前,変更後")
+            self.assertTrue(any(r.startswith("移動,NET_NIGHT_ACCT/SEND_MAIL,所属,NET_MONTH_RPT") for r in rows))
+            page = (tmp_path / "d" / "diff_overview.drawio").read_text(encoding="utf-8")
+            self.assertIn("strokeColor=#c0392b", page)  # removed unit / edge drawn in red
+            self.assertIn("strokeColor=#1e8449", page)  # added unit / edge drawn in green
+            self.assertFalse((tmp_path / "d" / "drawio").exists())
+
     def test_scale_1200_jobs_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

@@ -36,6 +36,8 @@ class SvgTopologyViewer {
       ["arrow-impact", "#dc2626"],
       ["arrow-impact-up", "#d97706"],
       ["arrow-impact-down", "#dc2626"],
+      ["arrow-diff-added", "#1e8449"],
+      ["arrow-diff-removed", "#c0392b"],
     ];
     for (const [id, color] of colors) {
       const m = document.createElementNS("http://www.w3.org/2000/svg", "marker");
@@ -279,6 +281,23 @@ class SvgTopologyViewer {
     return el;
   }
 
+  // Generation diff (metadata.diff_status) colors, same palette as the draw.io diff page.
+  _diffStyle(meta) {
+    const st = meta && meta.diff_status;
+    if (st === "added") return { fill: "#d5f5e3", stroke: "#1e8449", dash: null };
+    if (st === "removed") return { fill: "#fadbd8", stroke: "#c0392b", dash: "6,3" };
+    if (st === "changed") return { fill: "#fdebd0", stroke: "#d35400", dash: null };
+    if (st === "moved") return { fill: "#d6eaf8", stroke: "#1f618d", dash: null };
+    return null;
+  }
+
+  _diffTitle(meta) {
+    if (!meta || !meta.diff_status || meta.diff_status === "same") return "";
+    const label = { added: "追加", removed: "削除", changed: "変更", moved: "移動" }[meta.diff_status] || meta.diff_status;
+    const extra = meta.diff_changes || (meta.diff_moved_from ? `移動前: ${meta.diff_moved_from}` : "");
+    return `[差分: ${label}] ${extra}`.trim();
+  }
+
   _isDeprecated(meta) {
     return Boolean(meta && (meta.old_master || meta.pending_delete));
   }
@@ -429,15 +448,16 @@ class SvgTopologyViewer {
       const strokeColor = isDep ? "#6b7280" : (isExt ? "#666" : "#9673a6");
       const fillColor = isDep ? "#e5e7eb" : (isExt ? "#f5f5f5" : "#e1d5e7");
       const dashArr = isDep ? "5,3" : (isExt ? "5,4" : null);
+      const dl = this._diffStyle(n.metadata);
       const g = this._el("g", { "data-node-id": n.id, style: "cursor:pointer" });
       g.appendChild(this._el("rect", {
         class: "node-box",
-        "data-orig-stroke": strokeColor,
+        "data-orig-stroke": dl ? dl.stroke : strokeColor,
         x: n.x, y: n.y, width: n.width, height: n.height, rx: 6,
-        fill: fillColor,
-        stroke: strokeColor,
-        "stroke-width": 1.5,
-        "stroke-dasharray": dashArr,
+        fill: dl ? dl.fill : fillColor,
+        stroke: dl ? dl.stroke : strokeColor,
+        "stroke-width": dl ? 2.2 : 1.5,
+        "stroke-dasharray": dl ? dl.dash : dashArr,
       }));
       const t1 = this._el("text", { x: n.x + n.width / 2, y: n.y + 24, "text-anchor": "middle", "font-size": 12, "font-weight": "700", fill: isDep ? "#374151" : "#1f2937" });
       t1.textContent = this._trunc(n.name, 20);
@@ -544,6 +564,8 @@ class SvgTopologyViewer {
       else if (n.node_type === "recovery") { fill = "#f8cecc"; stroke = "#b85450"; dash = "5,3"; }
       else if (n.node_type === "condition") { fill = "#fff2cc"; stroke = "#d6b656"; }
       else if (n.node_type === "external") { fill = "#f5f5f5"; stroke = "#666666"; dash = "5,4"; }
+      const dl = this._diffStyle(n.metadata);
+      if (dl) ({ fill, stroke, dash } = dl);
 
       const g = this._el("g", { "data-node-id": n.id, style: "cursor:pointer" });
       g.appendChild(this._el("rect", {
@@ -563,7 +585,7 @@ class SvgTopologyViewer {
         : (cmt ? this._trunc(cmt, 20) : host);
       g.appendChild(t2);
       const titleEl = this._el("title");
-      titleEl.textContent = [n.name, cmt, host].filter(Boolean).join("\n");
+      titleEl.textContent = [n.name, cmt, host, this._diffTitle(n.metadata)].filter(Boolean).join("\n");
       g.appendChild(titleEl);
 
       g.addEventListener("click", (e) => {
@@ -612,13 +634,14 @@ class SvgTopologyViewer {
     for (const c of containers) {
       const isNet = c.node_type === "net";
       const dep = Boolean(c.deprecated);
-      const stroke = dep ? "#6b7280" : (isNet ? "#9673a6" : "#4a6fa5");
+      const dl = this._diffStyle(c.metadata);
+      const stroke = dl ? dl.stroke : (dep ? "#6b7280" : (isNet ? "#9673a6" : "#4a6fa5"));
       const g = this._el("g", { "data-node-id": c.id, style: "cursor:pointer" });
       g.appendChild(this._el("rect", {
         class: "node-box", "data-orig-stroke": stroke,
         x: c.x, y: c.y, width: c.width, height: c.height, rx: 6,
-        fill: dep ? "#f3f4f6" : (isNet ? "#faf7fc" : "#f8fafc"),
-        stroke, "stroke-width": 1.5, "stroke-dasharray": dep ? "6,3" : null,
+        fill: dl ? dl.fill : (dep ? "#f3f4f6" : (isNet ? "#faf7fc" : "#f8fafc")),
+        stroke, "stroke-width": dl ? 2.2 : 1.5, "stroke-dasharray": dl ? dl.dash : (dep ? "6,3" : null),
       }));
       g.appendChild(this._el("rect", {
         x: c.x, y: c.y, width: c.width, height: 28, rx: 6,
@@ -629,7 +652,7 @@ class SvgTopologyViewer {
       t.textContent = this._trunc(cmt ? `${c.name} (${cmt})` : c.name, Math.max(8, Math.floor((c.width - 20) / 7)));
       g.appendChild(t);
       const titleEl = this._el("title");
-      titleEl.textContent = [c.name, cmt, "ダブルクリックでこの範囲だけ表示"].filter(Boolean).join("\n");
+      titleEl.textContent = [c.name, cmt, this._diffTitle(c.metadata), "ダブルクリックでこの範囲だけ表示"].filter(Boolean).join("\n");
       g.appendChild(titleEl);
       g.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -655,6 +678,8 @@ class SvgTopologyViewer {
       else if (n.node_type === "recovery") { fill = "#f8cecc"; stroke = "#b85450"; dash = "5,3"; }
       else if (n.node_type === "condition") { fill = "#fff2cc"; stroke = "#d6b656"; }
       else if (n.node_type === "external") { fill = "#f5f5f5"; stroke = "#666666"; dash = "5,4"; }
+      const dl = this._diffStyle(n.metadata);
+      if (dl) ({ fill, stroke, dash } = dl);
       const g = this._el("g", { "data-node-id": n.id, style: "cursor:pointer" });
       g.appendChild(this._el("rect", {
         class: "node-box", "data-orig-stroke": stroke,
@@ -670,7 +695,7 @@ class SvgTopologyViewer {
       t2.textContent = n.node_type === "external" ? "(External)" : (cmt ? this._trunc(cmt, 22) : host);
       g.appendChild(t2);
       const titleEl = this._el("title");
-      titleEl.textContent = [n.name, cmt, host].filter(Boolean).join("\n");
+      titleEl.textContent = [n.name, cmt, host, this._diffTitle(n.metadata)].filter(Boolean).join("\n");
       g.appendChild(titleEl);
       g.addEventListener("click", (e) => {
         e.stopPropagation();
@@ -808,6 +833,9 @@ class SvgTopologyViewer {
     else if (e.edge_type === "recovery") { stroke = "#b85450"; marker = "url(#arrow-recovery)"; dash = "5,3"; }
     else if (e.edge_type === "cond") { stroke = "#d97706"; marker = "url(#arrow-cond)"; dash = "4,3"; }
     else if (e.edge_type === "cross_net") { stroke = "#0066cc"; marker = "url(#arrow-cross)"; width = "2"; }
+    const edgeDiff = e.metadata && e.metadata.diff_status;
+    if (edgeDiff === "added") { stroke = "#1e8449"; marker = "url(#arrow-diff-added)"; dash = null; width = "2.2"; }
+    else if (edgeDiff === "removed") { stroke = "#c0392b"; marker = "url(#arrow-diff-removed)"; dash = "6,3"; width = "2.2"; }
 
     const p = this._el("path", {
       "data-edge-key": `${e.source_id}->${e.target_id}`,
