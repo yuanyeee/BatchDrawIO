@@ -877,7 +877,8 @@
         <div class="kpi-card ${s.removed_nodes_count ? "kpi-danger" : ""}"><div>欠落ノード (Oldのみ)</div><div class="kpi-num">${s.removed_nodes_count}</div></div>
         ${res.mode === "same" ? `
         <div class="kpi-card ${s.changed_nodes_count ? "kpi-warn" : ""}"><div>変更ノード (属性)</div><div class="kpi-num">${s.changed_nodes_count}</div></div>
-        <div class="kpi-card"><div>移動ノード (所属)</div><div class="kpi-num">${s.moved_nodes_count}</div></div>` : ""}
+        <div class="kpi-card"><div>移動ノード (所属)</div><div class="kpi-num">${s.moved_nodes_count}</div></div>
+        <div class="kpi-card ${s.changed_edges_count ? "kpi-warn" : ""}"><div>ラベル変更エッジ</div><div class="kpi-num">${s.changed_edges_count}</div></div>` : ""}
         <div class="kpi-card kpi-ok"><div>一致エッジ</div><div class="kpi-num">${s.matched_edges}</div></div>
         <div class="kpi-card"><div>追加エッジ (Newのみ)</div><div class="kpi-num">${s.added_edges_count}</div></div>
         <div class="kpi-card ${s.removed_edges_count ? "kpi-danger" : ""}"><div>欠落エッジ (Oldのみ)</div><div class="kpi-num">${s.removed_edges_count}</div></div>
@@ -917,6 +918,17 @@
     }
   }
 
+  // Show old/new values with only the differing middle part marked (common prefix/suffix kept plain).
+  function diffPair(oldVal, newVal) {
+    const a = String(oldVal ?? ""), b = String(newVal ?? "");
+    let p = 0;
+    while (p < a.length && p < b.length && a[p] === b[p]) p++;
+    let q = 0;
+    while (q < a.length - p && q < b.length - p && a[a.length - 1 - q] === b[b.length - 1 - q]) q++;
+    const mark = (str, cls) => `${escapeHtml(str.slice(0, p))}<mark class="${cls}">${escapeHtml(str.slice(p, str.length - q))}</mark>${escapeHtml(str.slice(str.length - q))}`;
+    return [mark(a, "diff-old"), mark(b, "diff-new")];
+  }
+
   function renderDiffTable(viewKey) {
     if (!LAST_DIFF) return;
     $$("#diffTabs button").forEach((b) => {
@@ -925,6 +937,15 @@
       b.classList.toggle("btn-outline", !act);
     });
     const wrap = $("#diffTableWrap");
+    if (viewKey === "changed_edges") {
+      const list = LAST_DIFF.changed_edges || [];
+      wrap.innerHTML = !list.length
+        ? '<div class="empty-hint">該当する差分はありません。</div>'
+        : `<table class="data-table"><thead><tr><th>Source</th><th>Target</th><th>Type</th><th>変更前ラベル</th><th>変更後ラベル</th></tr></thead><tbody>${
+          list.map((c) => { const [o, n] = diffPair(c.old_label, c.new_label); return `<tr><td><code>${escapeHtml(c.source)}</code></td><td><code>${escapeHtml(c.target)}</code></td><td>${escapeHtml(c.type)}</td><td>${o}</td><td>${n}</td></tr>`; }).join("")
+        }</tbody></table>`;
+      return;
+    }
     if (viewKey === "changed_nodes" || viewKey === "moved_nodes") {
       const list = LAST_DIFF[viewKey] || [];
       if (!list.length) {
@@ -933,7 +954,7 @@
       }
       wrap.innerHTML = viewKey === "changed_nodes"
         ? `<table class="data-table"><thead><tr><th>ユニット</th><th>項目</th><th>変更前</th><th>変更後</th></tr></thead><tbody>${
-          list.flatMap((c) => Object.entries(c.changes).map(([k, v]) => `<tr><td><code>${escapeHtml(c.id)}</code></td><td>${escapeHtml(k)}</td><td>${escapeHtml(v.old)}</td><td>${escapeHtml(v.new)}</td></tr>`)).join("")
+          list.flatMap((c) => Object.entries(c.changes).map(([k, v]) => { const [o, n] = diffPair(v.old, v.new); return `<tr><td><code>${escapeHtml(c.id)}</code></td><td>${escapeHtml(k)}</td><td>${o}</td><td>${n}</td></tr>`; })).join("")
         }</tbody></table>`
         : `<table class="data-table"><thead><tr><th>ユニット</th><th>移動前</th><th>移動後</th></tr></thead><tbody>${
           list.map((m) => `<tr><td><code>${escapeHtml(m.new_id)}</code></td><td><code>${escapeHtml(m.old_parent || m.old_id)}</code></td><td><code>${escapeHtml(m.new_parent)}</code></td></tr>`).join("")

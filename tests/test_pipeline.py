@@ -328,6 +328,41 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
             self.assertIn("strokeColor=#1e8449", page)  # added unit / edge drawn in green
             self.assertFalse((tmp_path / "d" / "drawio").exists())
 
+    def test_jp1_generation_diff_attributes_groups_and_edge_labels(self) -> None:
+        from batchdrawio.diff import build_diff_overlay
+        from batchdrawio.renderers.drawio import _build_nested_diagram
+
+        old = parse_jp1_file(SAMPLES_DIR / "jp1_sample.ajs")
+        new = JobGraph.from_json(old.to_json())  # deep copy
+        net = "/GRP_ACCT/NET_NIGHT_ACCT"
+        new.nodes[net].metadata["jp1_attrs"][0]["value"] = "/GRP_SALES/OTHER"
+        new.nodes["/GRP_SALES/NET_DAILY_SALES/CALC_SALES"].metadata["host"] = "SV_NEW"
+        new.nodes["/GRP_SALES/NET_DAILY_SALES/CALC_SALES"].grid_x = 999  # layout only: not a change
+        new.add_node(JobNode("/GRP_NEW", "GRP_NEW", NodeType.GROUP))
+        for e in new.edges:
+            if e.label == "待ち合わせ(eun)":
+                e.label = "待ち合わせ(eun) 変更"
+
+        d = compare_graphs(old, new)
+        changes = {c["id"]: c["changes"] for c in d.changed_nodes}
+        # One JP1 attribute is reported on its own, not the whole attribute list as JSON
+        self.assertEqual(
+            changes[net],
+            {"jp1_attrs.待ち合わせ対象ユニット (eun)": {"old": "/GRP_SALES/NET_DAILY_SALES", "new": "/GRP_SALES/OTHER"}},
+        )
+        self.assertEqual(changes["/GRP_SALES/NET_DAILY_SALES/CALC_SALES"], {"host": {"old": "SV_SALES01", "new": "SV_NEW"}})
+        self.assertEqual(d.added_nodes, ["/GRP_NEW"])  # groups are compared in a generation diff
+        self.assertEqual(
+            [(c["source"], c["old_label"], c["new_label"]) for c in d.changed_edges],
+            [("/GRP_SALES/NET_DAILY_SALES", "待ち合わせ(eun)", "待ち合わせ(eun) 変更")],
+        )
+        self.assertEqual(d.added_edges, [])  # a relabeled edge is not "removed + added"
+
+        overlay = build_diff_overlay(old, new, d)
+        page = ET.tostring(_build_nested_diagram(overlay, hide_recovery=False), encoding="unicode")
+        self.assertIn("変更: host", page)  # changed field names are written on the box
+        self.assertIn("strokeColor=#d35400", page)  # relabeled edge / changed unit in orange
+
     def test_scale_1200_jobs_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

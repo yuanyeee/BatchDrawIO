@@ -836,6 +836,7 @@ class SvgTopologyViewer {
     const edgeDiff = e.metadata && e.metadata.diff_status;
     if (edgeDiff === "added") { stroke = "#1e8449"; marker = "url(#arrow-diff-added)"; dash = null; width = "2.2"; }
     else if (edgeDiff === "removed") { stroke = "#c0392b"; marker = "url(#arrow-diff-removed)"; dash = "6,3"; width = "2.2"; }
+    else if (edgeDiff === "changed") { stroke = "#d35400"; marker = "url(#arrow-cond)"; dash = null; width = "2.2"; }
 
     const p = this._el("path", {
       "data-edge-key": `${e.source_id}->${e.target_id}`,

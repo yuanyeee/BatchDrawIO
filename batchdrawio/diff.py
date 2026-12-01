@@ -30,6 +30,8 @@ class DiffResult:
     changed_nodes: list[dict[str, Any]] = field(default_factory=list)
     # same mode only: {"old_id", "new_id", "name", "old_parent", "new_parent"}
     moved_nodes: list[dict[str, Any]] = field(default_factory=list)
+    # same mode only: {"source", "target", "type", "old_label", "new_label"}
+    changed_edges: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -43,9 +45,11 @@ class DiffResult:
                 "matched_edges": self.matched_edges,
                 "added_edges_count": len(self.added_edges),
                 "removed_edges_count": len(self.removed_edges),
+                "changed_edges_count": len(self.changed_edges),
             },
             "changed_nodes": self.changed_nodes,
             "moved_nodes": self.moved_nodes,
+            "changed_edges": self.changed_edges,
             "added_nodes": self.added_nodes,
             "removed_nodes": self.removed_nodes,
             "added_edges": [
@@ -95,6 +99,13 @@ def _flat_meta(node: JobNode) -> dict[str, str]:
             for kk, vv in v.items():
                 if vv not in (None, ""):
                     out[f"{k}.{kk}"] = json.dumps(vv, ensure_ascii=False) if isinstance(vv, (dict, list)) else str(vv)
+        elif isinstance(v, list) and v and all(isinstance(x, dict) and "label" in x for x in v):
+            for x in v:
+                key = f"{k}.{x['label']}"
+                n = 2
+                while key in out:  # the same attribute can repeat (e.g. several eun=)
+                    key, n = f"{k}.{x['label']}#{n}", n + 1
+                out[key] = str(x.get("value", ""))
         elif isinstance(v, list):
             out[k] = json.dumps(v, ensure_ascii=False)
         else:
@@ -108,7 +119,7 @@ def _field_changes(old: JobNode, new: JobNode) -> dict[str, dict[str, str]]:
 
 
 def _compare_same_system(old_graph: JobGraph, new_graph: JobGraph, mapping: dict[str, str]) -> DiffResult:
-    compare_types = LEAF_NODE_TYPES | {NodeType.NET}
+    compare_types = set(NodeType)  # groups and external references are part of a generation too
     old_nodes = {mapping.get(nid, nid): n for nid, n in old_graph.nodes.items() if n.node_type in compare_types}
     new_nodes = {nid: n for nid, n in new_graph.nodes.items() if n.node_type in compare_types}
     old_parent = {k: mapping.get(n.parent_id or "", n.parent_id or "") for k, n in old_nodes.items()}
@@ -148,8 +159,14 @@ def _compare_same_system(old_graph: JobGraph, new_graph: JobGraph, mapping: dict
         s_id, t_id = mapping.get(e.source_id, e.source_id), mapping.get(e.target_id, e.target_id)
         return (ids.get(s_id, s_id), ids.get(t_id, t_id), e.edge_type.value)
 
-    old_edges = {edge_key(e, old_to_new) for e in old_graph.edges}
-    new_edges = {(e.source_id, e.target_id, e.edge_type.value) for e in new_graph.edges}
+    old_labels = {edge_key(e, old_to_new): e.label for e in old_graph.edges}
+    new_labels = {(e.source_id, e.target_id, e.edge_type.value): e.label for e in new_graph.edges}
+    old_edges, new_edges = set(old_labels), set(new_labels)
+    changed_edges = [
+        {"source": k[0], "target": k[1], "type": k[2], "old_label": old_labels[k], "new_label": new_labels[k]}
+        for k in sorted(old_edges & new_edges)
+        if old_labels[k] != new_labels[k]
+    ]
     return DiffResult(
         added_nodes=sorted(added),
         removed_nodes=sorted(removed),
@@ -160,6 +177,7 @@ def _compare_same_system(old_graph: JobGraph, new_graph: JobGraph, mapping: dict
         mode="same",
         changed_nodes=changed,
         moved_nodes=moved,
+        changed_edges=changed_edges,
     )
 
 
@@ -237,6 +255,7 @@ def build_diff_overlay(old_graph: JobGraph, new_graph: JobGraph, diff: DiffResul
             n.metadata["diff_changes"] = "; ".join(
                 f"{k}: {v['old']} → {v['new']}" for k, v in changed[nid]["changes"].items()
             )
+            n.metadata["diff_fields"] = ", ".join(changed[nid]["changes"])
         if nid in moved:
             n.metadata["diff_moved_from"] = moved[nid]["old_parent"] or moved[nid]["old_id"]
 
@@ -252,8 +271,12 @@ def build_diff_overlay(old_graph: JobGraph, new_graph: JobGraph, diff: DiffResul
     for oid in diff.removed_nodes:
         add_removed(oid)
     added_edges = set(diff.added_edges)
+    relabeled = {(c["source"], c["target"], c["type"]): c["old_label"] for c in diff.changed_edges}
     for e in g.edges:
-        e.metadata["diff_status"] = "added" if (e.source_id, e.target_id, e.edge_type.value) in added_edges else "same"
+        key = (e.source_id, e.target_id, e.edge_type.value)
+        e.metadata["diff_status"] = "added" if key in added_edges else "changed" if key in relabeled else "same"
+        if key in relabeled:
+            e.metadata["diff_old_label"] = relabeled[key]
     for s_id, t_id, et in diff.removed_edges:
         if s_id in g.nodes and t_id in g.nodes:
             g.edges.append(JobEdge(s_id, t_id, EdgeType(et), metadata={"diff_status": "removed"}))
@@ -319,6 +342,7 @@ def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path
         md_lines[7:7] = [  # right after the node counts in the summary
             f"- **変更ノード数（属性変更）**: {len(diff.changed_nodes)}",
             f"- **移動ノード数（所属変更）**: {len(diff.moved_nodes)}",
+            f"- **ラベル変更エッジ数**: {len(diff.changed_edges)}",
         ]
         if diff.moved_nodes:
             md_lines.extend(["## 移動ノード（所属グループ／ネットの変更）", "", "| ユニット | 移動前 | 移動後 |", "| :--- | :--- | :--- |"])
@@ -331,6 +355,11 @@ def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path
                 for k, v in c["changes"].items():
                     md_lines.append(f"| `{c['id']}` | {k} | {v['old']} | {v['new']} |")
             md_lines.append("")
+        if diff.changed_edges:
+            md_lines.extend(["## ラベル変更エッジ", "", "| Source | Target | Type | 変更前 | 変更後 |", "| :--- | :--- | :--- | :--- | :--- |"])
+            for c in diff.changed_edges:
+                md_lines.append(f"| `{c['source']}` | `{c['target']}` | `{c['type']}` | {c['old_label']} | {c['new_label']} |")
+            md_lines.append("")
         # Flat change list for Excel / Google Sheets reviewers (BOM so Excel reads it as UTF-8).
         rows = [["種別", "ID", "項目", "変更前", "変更後"]]
         rows += [["追加", nid, "", "", ""] for nid in diff.added_nodes]
@@ -339,6 +368,7 @@ def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path
         rows += [["変更", c["id"], k, v["old"], v["new"]] for c in diff.changed_nodes for k, v in c["changes"].items()]
         rows += [["エッジ追加", f"{s_id} -> {t_id}", et, "", ""] for s_id, t_id, et in diff.added_edges]
         rows += [["エッジ削除", f"{s_id} -> {t_id}", et, "", ""] for s_id, t_id, et in diff.removed_edges]
+        rows += [["エッジ変更", f"{c['source']} -> {c['target']}", "ラベル", c["old_label"], c["new_label"]] for c in diff.changed_edges]
         with (dest / "diff_changes.csv").open("w", encoding="utf-8-sig", newline="") as fh:
             csv.writer(fh).writerows(rows)
 

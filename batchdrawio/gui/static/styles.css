@@ -373,3 +373,5 @@ input[type="text"], input[type="number"], select {
 .modal-foot { border-bottom: none; border-top: 1px solid var(--border); justify-content: flex-end; }
 .modal-body { padding: 14px 16px; overflow-y: auto; }
 .map-grid { display: grid; grid-template-columns: 120px 1fr; gap: 6px; align-items: center; font-size: 12px; }
+mark.diff-old { background: #fadbd8; color: #922b21; text-decoration: line-through; padding: 0 1px; }
+mark.diff-new { background: #d5f5e3; color: #145a32; padding: 0 1px; }

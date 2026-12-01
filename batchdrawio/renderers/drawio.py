@@ -1451,8 +1451,23 @@ DIFF_STYLES = {
 }
 DIFF_EDGE_STYLES = {
     "added": "strokeColor=#1e8449;strokeWidth=2;dashed=0;",
+    "changed": "strokeColor=#d35400;strokeWidth=2;dashed=0;",
     "removed": "strokeColor=#c0392b;strokeWidth=2;dashed=1;",
 }
+
+
+def _diff_note(meta: dict) -> str:
+    """Extra label line on a diff page: which fields changed, or where a unit moved from."""
+    status = meta.get("diff_status")
+    if status == "changed" and meta.get("diff_fields"):
+        text, color = f"変更: {meta['diff_fields']}", "#d35400"
+    elif status == "moved" and meta.get("diff_moved_from"):
+        text, color = f"移動元: {meta['diff_moved_from']}", "#1f618d"
+    else:
+        return ""
+    if len(text) > 40:
+        text = text[:39] + "…"
+    return f'<br/><font style="font-size:9px;color:{color};">{html.escape(text, quote=True)}</font>'
 
 
 def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
@@ -1469,9 +1484,10 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
         else:
             style = _node_style(n.node_type, deprecated=b["deprecated"])
         style += DIFF_STYLES.get(str(n.metadata.get("diff_status")), "")
+        label = b["label_html"] + _diff_note(n.metadata)
         parent = _safe_id("nest", b["parent_id"]) if b["parent_id"] else "1"
         _add_vertex(
-            root, _safe_id("nest", n.id), b["label_html"], b["rel_x"], b["rel_y"], b["width"], b["height"],
+            root, _safe_id("nest", n.id), label, b["rel_x"], b["rel_y"], b["width"], b["height"],
             style, parent=parent, metadata=n.metadata,
         )
 
