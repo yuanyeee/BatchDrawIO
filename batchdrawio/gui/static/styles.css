@@ -382,3 +382,7 @@ mark.diff-new { background: #d5f5e3; color: #145a32; padding: 0 1px; }
 .status-banner-diff.diff-changed { background: #fdebd0; border-color: #d35400; color: #873600; }
 .status-banner-diff.diff-moved { background: #d6eaf8; border-color: #1f618d; color: #154360; }
 .auth-help-banner { position: sticky; top: 0; z-index: 1000; padding: 10px 16px; background: #fdecea; color: #7f1d1d; border-bottom: 2px solid #dc2626; font-size: 13px; }
+.tree-tag.tag-diff-added { background: #d5f5e3; color: #145a32; }
+.tree-tag.tag-diff-removed { background: #fadbd8; color: #922b21; }
+.tree-tag.tag-diff-changed { background: #fdebd0; color: #873600; }
+.tree-tag.tag-diff-moved { background: #d6eaf8; color: #154360; }

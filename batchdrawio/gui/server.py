@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import atexit
 import hmac
+import json
 import secrets
 import sys
 import threading
@@ -16,6 +18,7 @@ from batchdrawio.gui.api import handle_api
 from batchdrawio.gui.state import GuiState
 
 _MEIPASS = getattr(sys, "_MEIPASS", None)
+MAX_REQUEST_BYTES = 150 * 1024 * 1024  # ~100MB file after base64 upload encoding
 STATIC_DIR = (
     (Path(_MEIPASS) / "batchdrawio" / "gui" / "static")
     if _MEIPASS
@@ -101,7 +104,17 @@ class _RequestHandler(BaseHTTPRequestHandler):
                 self._send_bytes(403, "application/json; charset=utf-8", err)
                 return
 
-            length = int(self.headers.get("Content-Length", "0") or "0")
+            try:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_REQUEST_BYTES:
+                mb = MAX_REQUEST_BYTES // (1024 * 1024)
+                err = json.dumps({"error": f"リクエストが大きすぎます（上限 {mb}MB）"}, ensure_ascii=False).encode("utf-8")
+                self.close_connection = True  # the unread body must not be parsed as a next request
+                self._send_bytes(413, "application/json; charset=utf-8", err)
+                return
+            self.server.gui_state.heartbeat()  # type: ignore[attr-defined]
             body_bytes = self.rfile.read(length) if length > 0 else b""
             status, ctype, data, extra = handle_api(
                 method=method,
@@ -137,9 +150,10 @@ def create_gui_server(
     port: int = 8765,
     token: Optional[str] = None,
     repo_root: Optional[Path] = None,
+    output_root: Optional[Path] = None,
 ) -> BatchDrawIOHttpServer:
     """Create a loopback-only BatchDrawIO HTTP server (falls back to free port if busy)."""
-    state = GuiState(repo_root=repo_root)
+    state = GuiState(repo_root=repo_root, output_root=output_root)
     auth_token = token or secrets.token_urlsafe(32)
     try:
         return BatchDrawIOHttpServer(("127.0.0.1", port), state=state, token=auth_token)
@@ -155,15 +169,19 @@ def run_gui_server(port: int = 8765, open_browser: bool = True) -> int:
     print(f"BatchDrawIO GUI 起動完了: http://127.0.0.1:{actual_port}/")
     print("ブラウザのタブを閉じた場合は、次のURLを開き直してください（このウィンドウを閉じるまで有効）:")
     print(f"  {url}")
+    state = server.gui_state  # type: ignore[attr-defined]
+    print(f"出力先（未指定時）: {state.default_out_dir}")
     print("終了するには Ctrl+C を押してください。")
 
     if open_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 
+    atexit.register(state.cleanup)  # also on errors; a closed console window is swept on the next launch
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nBatchDrawIO GUI を終了します。")
     finally:
         server.server_close()
+        state.cleanup()
     return 0

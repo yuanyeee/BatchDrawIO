@@ -1527,6 +1527,13 @@ def _build_nested_diagram(graph: JobGraph, hide_recovery: bool) -> ET.Element:
     return diagram
 
 
+def write_diff_drawio(overlay: JobGraph, out_dir: str | Path) -> Path:
+    """Write a diff overlay graph (see diff.build_diff_overlay) as one colored nested page."""
+    out_path = Path(out_dir) / "diff_overview.drawio"
+    _write_mxfile([_build_nested_diagram(overlay, hide_recovery=False)], out_path)
+    return out_path
+
+
 def render_drawio(
     graph: JobGraph,
     out_dir: str | Path,

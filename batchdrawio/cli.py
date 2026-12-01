@@ -13,6 +13,7 @@ from batchdrawio.encoding_utils import read_text_safe
 from batchdrawio.ir import JobGraph
 from batchdrawio.parsers import parse_aauto_csv, parse_jp1_da, parse_jp1_file
 from batchdrawio.renderers import render_drawio, render_jp1_da, render_ledger_csv, render_mermaid
+from batchdrawio.renderers.drawio import write_diff_drawio
 
 
 def _cmd_convert(args: argparse.Namespace) -> int:
@@ -88,11 +89,7 @@ def _cmd_diff(args: argparse.Namespace) -> int:
     print(f"[Diff] mode={result.mode} {md_path} / {json_path}")
     if result.mode == "same":
         # Same-system generations: one nested page colored by added / removed / changed / moved.
-        overlay = build_diff_overlay(old_graph, new_graph, result)
-        diagram = render_drawio(overlay, args.out, split_by="nested")[0]
-        diff_page = Path(args.out) / "diff_overview.drawio"
-        diagram.replace(diff_page)
-        diagram.parent.rmdir()
+        diff_page = write_diff_drawio(build_diff_overlay(old_graph, new_graph, result), args.out)
         print(f"[Diff] {diff_page}")
         print(f"[Diff Summary] changed_nodes={len(result.changed_nodes)} moved_nodes={len(result.moved_nodes)}")
     print(

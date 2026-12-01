@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import tempfile
 import threading
 import time
@@ -22,7 +23,8 @@ SAMPLES_DIR = REPO_ROOT / "samples"
 class TestBatchDrawIOGuiApi(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
-        cls.server = create_gui_server(port=0, token="test-secret-token", repo_root=REPO_ROOT)
+        cls.out_tmp = tempfile.TemporaryDirectory()  # default output folder: never the user's Documents
+        cls.server = create_gui_server(port=0, token="test-secret-token", repo_root=REPO_ROOT, output_root=Path(cls.out_tmp.name))
         cls.port = cls.server.server_address[1]
         cls.base_url = f"http://127.0.0.1:{cls.port}"
         cls.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -33,6 +35,8 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.server.shutdown()
         cls.server.server_close()
+        cls.server.gui_state.cleanup()
+        cls.out_tmp.cleanup()
 
     def _req(
         self,
@@ -145,6 +149,89 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
             self._json("POST", "/api/diff?ws=winA", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
         diff_ws = [w for w in self._json("GET", "/api/workspaces")["workspaces"] if w["id"].startswith("diff-")]
         self.assertEqual(len(diff_ws), 5)
+
+    def test_server_guards_and_diff_review_helpers(self) -> None:
+        import http.client
+
+        from batchdrawio.gui import api as api_mod
+
+        # Oversized request is refused before its body is read
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        conn.putrequest("POST", "/api/upload")
+        conn.putheader("X-BatchDrawIO-Token", "test-secret-token")
+        conn.putheader("Content-Length", str(500 * 1024 * 1024))
+        conn.endheaders()
+        self.assertEqual(conn.getresponse().status, 413)
+        conn.close()
+
+        # Upload names lose characters Windows would misread (":" = NTFS stream)
+        up = self._json("POST", "/api/upload", {"filename": 'rep:o*r?t.csv', "content_base64": base64.b64encode(b"x").decode()})
+        self.assertEqual(up["filename"], "rep_o_r_t.csv")
+        self.assertTrue(Path(up["path"]).is_file())
+
+        # Only one native file dialog at a time
+        if self._json("GET", "/api/health").get("has_tkinter"):
+            with api_mod._BROWSE_LOCK:
+                st, _, _ = self._req("POST", "/api/browse", {"mode": "file"})
+            self.assertEqual(st, 409)
+
+        # GUI generation diff also writes the colored draw.io page; "差分あり" filter lists changed units
+        self._json("POST", "/api/load-sample?ws=gd", {"sample": "aauto"})
+        self._json("POST", "/api/load-sample?ws=gd", {"sample": "aauto"})
+        res = self._json("POST", "/api/diff?ws=gd", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
+        self.assertIn("drawio_download", res["report_files"])
+        self.assertTrue((Path(res["report_files"]["out_dir"]) / "diff_overview.drawio").is_file())
+        self.assertTrue(self._json("GET", f"/api/graph/summary?ws={res['overlay_ws']}")["summary"]["is_diff"])
+        self.assertFalse(self._json("GET", "/api/graph/summary?ws=gd")["summary"]["is_diff"])
+        tree = self._json("GET", f"/api/graph/tree?ws={res['overlay_ws']}&filter=diff")
+        self.assertEqual(tree["items"], [])  # identical generations: nothing to list
+
+    def test_gui_state_cleanup_and_stale_sweep(self) -> None:
+        import os
+        import time as _time
+
+        from batchdrawio.gui.state import GuiState, sweep_stale_work_dirs
+
+        with tempfile.TemporaryDirectory() as out:
+            st = GuiState(repo_root=REPO_ROOT, output_root=Path(out))
+            self.assertEqual(st.default_out_dir, Path(out).resolve())  # results never in the temp dir
+            (st.uploads_dir / "secret.csv").write_text("x", encoding="utf-8")
+            st.cleanup()
+            self.assertFalse(st.work_dir.exists())
+            self.assertTrue(Path(out).exists())
+
+            live = GuiState(repo_root=REPO_ROOT, output_root=Path(out))
+            stale = GuiState(repo_root=REPO_ROOT, output_root=Path(out))
+            old = _time.time() - 3 * 24 * 3600
+            for p in (stale.work_dir / ".alive", stale.work_dir):
+                os.utime(p, (old, old))
+            removed = sweep_stale_work_dirs()
+            self.assertIn(stale.work_dir, removed)
+            self.assertTrue(live.work_dir.exists())  # a running server's dir is left alone
+            live.cleanup()
+
+    def test_stale_sweep_never_follows_planted_links(self) -> None:
+        import subprocess
+
+        from batchdrawio.gui.state import sweep_stale_work_dirs
+
+        with tempfile.TemporaryDirectory() as victim, tempfile.TemporaryDirectory() as base:
+            keep = Path(victim) / "important.txt"
+            keep.write_text("must survive", encoding="utf-8")
+            link = Path(base) / "batchdrawio_gui_planted"
+            try:
+                try:
+                    link.symlink_to(victim, target_is_directory=True)
+                except OSError:  # Windows without symlink privilege: a junction needs none
+                    made = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), victim], capture_output=True)
+                    if made.returncode != 0:
+                        self.skipTest("cannot create a symlink or junction here")
+                # a private base dir, so "everything looks stale" cannot touch real running servers
+                sweep_stale_work_dirs(now=time.time() + 10 * 24 * 3600, base=Path(base))
+                self.assertTrue(keep.exists())  # the link's target is untouched
+            finally:
+                if os.path.lexists(link):
+                    os.rmdir(link) if os.name == "nt" else link.unlink()
 
     def test_diff_overlay_l1_edges_carry_diff_status(self) -> None:
         from batchdrawio.gui.api import _build_l1_payload
@@ -437,7 +524,7 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
 
     def test_missing_samples_dir_returns_404_and_keeps_demo_1200(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            srv = create_gui_server(port=0, token="pip-test-token", repo_root=Path(tmp))
+            srv = create_gui_server(port=0, token="pip-test-token", repo_root=Path(tmp), output_root=Path(tmp) / "out")
             port = srv.server_address[1]
             thread = threading.Thread(target=srv.serve_forever, daemon=True)
             thread.start()

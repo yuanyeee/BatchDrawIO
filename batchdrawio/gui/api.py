@@ -30,7 +30,7 @@ from batchdrawio.layout import (
 )
 from batchdrawio.parsers import parse_aauto_csv, parse_jp1_da, parse_jp1_file
 from batchdrawio.renderers import render_drawio, render_jp1_da, render_ledger_csv, render_mermaid
-from batchdrawio.renderers.drawio import compute_nested_layout
+from batchdrawio.renderers.drawio import compute_nested_layout, write_diff_drawio
 from batchdrawio.renderers.jp1_da_exporter import build_da_rows
 from batchdrawio.renderers.mermaid import (
     _escape_label,
@@ -915,10 +915,29 @@ def _graph_summary_payload(graph: JobGraph, source_label: str) -> dict[str, Any]
     )
     s["over30b_count"] = over30b
     s["source_label"] = source_label
+    s["is_diff"] = "diff" in graph.metadata
     return s
 
 
 _WS_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+_BROWSE_LOCK = threading.Lock()  # Tk dialogs from two request threads at once can hang Tk
+
+
+def _browse_dialog(mode: str) -> tuple[int, str, bytes, dict[str, str]]:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        if mode == "dir":
+            selected = filedialog.askdirectory(title="出力先フォルダを選択")
+        else:
+            selected = filedialog.askopenfilename(title="入力ファイルを選択")
+    finally:
+        root.destroy()
+    return _json_resp(200, {"supported": True, "path": selected or ""})
 
 
 def handle_api(
@@ -957,7 +976,8 @@ def handle_api(
             })
 
         if method == "POST" and path == "/api/upload":
-            filename = Path(str(body.get("filename") or "upload.dat")).name
+            filename = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "_", Path(str(body.get("filename") or "upload.dat")).name)
+            filename = filename.strip(" .") or "upload.dat"
             raw_b64 = str(body.get("content_base64") or "")
             raw = base64.b64decode(raw_b64)
             dest = state.uploads_dir / f"{uuid.uuid4().hex[:8]}_{filename}"
@@ -967,21 +987,12 @@ def handle_api(
         if method == "POST" and path == "/api/browse":
             if not _has_tkinter():
                 return _json_resp(200, {"supported": False, "path": ""})
-            mode = body.get("mode", "file")
-            import tkinter as tk
-            from tkinter import filedialog
-
-            root = tk.Tk()
-            root.withdraw()
-            root.attributes("-topmost", True)
+            if not _BROWSE_LOCK.acquire(blocking=False):
+                return _json_resp(409, {"error": "ファイル選択画面がすでに開いています。先にその画面を閉じてください。"})
             try:
-                if mode == "dir":
-                    selected = filedialog.askdirectory(title="出力先フォルダを選択")
-                else:
-                    selected = filedialog.askopenfilename(title="入力ファイルを選択")
+                return _browse_dialog(str(body.get("mode", "file")))
             finally:
-                root.destroy()
-            return _json_resp(200, {"supported": True, "path": selected or ""})
+                _BROWSE_LOCK.release()
 
         if method == "POST" and path == "/api/csv-headers":
             target = Path(str(body.get("path") or ""))
@@ -1192,6 +1203,8 @@ def handle_api(
                     continue
                 if flt == "deprecated" and not _is_deprecated_node(node):
                     continue
+                if flt == "diff" and node.metadata.get("diff_status") in (None, "same"):
+                    continue
                 if flt == "warn30b" and (
                     node.node_type == NodeType.EXTERNAL
                     or len(node.name.encode("cp932", errors="replace")) <= 30
@@ -1331,11 +1344,13 @@ def handle_api(
             diff_mode = str(body.get("mode") or "auto")
             result = compare_graphs(old_g, new_g, id_map=id_map, mode=diff_mode if diff_mode in {"auto", "same", "cross"} else "auto")
             resp = result.to_dict()
+            overlay_graph: Optional[JobGraph] = None
             if result.mode == "same":
                 # The colored diff view lives in its own workspace so it can open in a new window.
                 overlay_ws = f"diff-{uuid.uuid4().hex[:8]}"
                 state.prune_workspaces("diff-", keep=4)  # with the new one: the last 5 diff views stay open
-                state.set_graph(build_diff_overlay(old_g, new_g, result), f"差分: {old_label} → {new_label}", overlay_ws)
+                overlay_graph = build_diff_overlay(old_g, new_g, result)
+                state.set_graph(overlay_graph, f"差分: {old_label} → {new_label}", overlay_ws)
                 resp["overlay_ws"] = overlay_ws
 
             out_dir_raw = str(body.get("out_dir") or "").strip()
@@ -1352,6 +1367,9 @@ def handle_api(
             csv_path = out_dir / "diff_changes.csv"
             if csv_path.exists():
                 resp["report_files"]["csv_download"] = f"/api/download?path={quote(str(csv_path))}"
+            if overlay_graph is not None:
+                page = write_diff_drawio(overlay_graph, out_dir)
+                resp["report_files"]["drawio_download"] = f"/api/download?path={quote(str(page))}"
             return _json_resp(200, resp)
 
         if method == "GET" and path == "/api/da/preview":

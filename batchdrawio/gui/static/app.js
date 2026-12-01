@@ -63,6 +63,21 @@
     return `${rawUrl}${sep}token=${encodeURIComponent(AUTH_TOKEN)}`;
   }
 
+  const DIFF_WINDOWS = {};
+
+  // Diff list row -> select that unit in the colored diff window (open it if needed).
+  function jumpToDiffNode(nid) {
+    const ws = LAST_DIFF && LAST_DIFF.overlay_ws;
+    if (!ws || !nid) return;
+    const w = DIFF_WINDOWS[ws];
+    if (w && !w.closed && SYNC) {
+      SYNC.postMessage({ type: "jump", targetWs: ws, nodeId: nid });
+      w.focus();
+    } else {
+      DIFF_WINDOWS[ws] = openWorkspaceWindow(ws, `&view=nested&focus=${encodeURIComponent(nid)}`);
+    }
+  }
+
   function openWorkspaceWindow(ws, extra = "") {
     // The token rides in the hash exactly like the first launch; the new window keeps it in its own sessionStorage.
     return window.open(`/?ws=${encodeURIComponent(ws)}${extra}#token=${encodeURIComponent(AUTH_TOKEN)}`, "_blank");
@@ -88,6 +103,10 @@
       }
       if ([...box.options].some((o) => o.value === keep)) box.value = keep;
     }
+  }
+
+  function updateDiffJobsVisibility(side) {
+    $(`#diff${side}Jobs`).closest(".path-row").style.display = $(`#diff${side}Source`).value === "aauto" ? "" : "none";
   }
 
   // JP1-DA Excel in the Diff tab: offer the workbook's sheets (blank = first sheet, as before).
@@ -134,6 +153,8 @@
     const showDepControls = CURRENT_SOURCE_SYSTEM === "aauto" || Number(summary.deprecated_count || 0) > 0;
     const depToggleWrap = $("#expHideDeprecated")?.closest("label");
     if (depToggleWrap) depToggleWrap.style.display = showDepControls ? "" : "none";
+    const diffChip = document.querySelector('#filterChips [data-filter="diff"]');
+    if (diffChip) diffChip.style.display = summary.is_diff ? "" : "none";
     const depChip = document.querySelector('#filterChips [data-filter="deprecated"]');
     if (depChip) {
       depChip.style.display = showDepControls ? "" : "none";
@@ -424,7 +445,10 @@
     row.className = "tree-row";
     row.dataset.treeId = item.id;
     let tagHtml = "";
-    if (item.deprecated) tagHtml = `<span class="tree-tag tag-deprecated">${escapeHtml(item.status_label || "旧マスタ")}</span>`;
+    const diffSt = item.metadata?.diff_status;
+    const diffName = { added: "追加", removed: "削除", changed: "変更", moved: "移動" }[diffSt];
+    if (diffName) tagHtml = `<span class="tree-tag tag-diff-${diffSt}">${diffName}</span>`;
+    else if (item.deprecated) tagHtml = `<span class="tree-tag tag-deprecated">${escapeHtml(item.status_label || "旧マスタ")}</span>`;
     else if (item.is_orphan) tagHtml = '<span class="tree-tag tag-orphan">孤立</span>';
     else if (item.node_type === "recovery") tagHtml = '<span class="tree-tag tag-recovery">回復</span>';
     else if (item.node_type === "condition") tagHtml = '<span class="tree-tag tag-condition">監視</span>';
@@ -940,6 +964,13 @@
         a2.textContent = "diff_report.json";
         dl.appendChild(a1);
         dl.appendChild(a2);
+        if (res.report_files.drawio_download) {
+          const a4 = document.createElement("a");
+          a4.className = "out-pill";
+          a4.href = downloadUrl(res.report_files.drawio_download);
+          a4.textContent = "差分図 diff_overview.drawio";
+          dl.appendChild(a4);
+        }
         if (res.report_files.csv_download) {
           const a3 = document.createElement("a");
           a3.className = "out-pill";
@@ -952,7 +983,7 @@
         const b = document.createElement("button");
         b.className = "btn btn-sm btn-primary";
         b.textContent = "差分を図で見る（新しいウィンドウ）";
-        b.addEventListener("click", () => openWorkspaceWindow(res.overlay_ws, "&view=nested"));
+        b.addEventListener("click", () => { DIFF_WINDOWS[res.overlay_ws] = openWorkspaceWindow(res.overlay_ws, "&view=nested"); });
         dl.appendChild(b);
       }
       $$("#diffTabs [data-same-only]").forEach((b) => { b.style.display = res.mode === "same" ? "" : "none"; });
@@ -975,6 +1006,16 @@
 
   function renderDiffTable(viewKey) {
     if (!LAST_DIFF) return;
+    renderDiffTableBody(viewKey);
+    // rows that name a unit (or an edge's source) jump to it in the diff window
+    $$("#diffTableWrap tr[data-nid]").forEach((tr) => {
+      if (!LAST_DIFF.overlay_ws) return;
+      tr.style.cursor = "pointer";
+      tr.addEventListener("click", () => jumpToDiffNode(tr.dataset.nid));
+    });
+  }
+
+  function renderDiffTableBody(viewKey) {
     $$("#diffTabs button").forEach((b) => {
       const act = b.dataset.diffview === viewKey;
       b.classList.toggle("btn-primary", act);
@@ -986,7 +1027,7 @@
       wrap.innerHTML = !list.length
         ? '<div class="empty-hint">該当する差分はありません。</div>'
         : `<table class="data-table"><thead><tr><th>Source</th><th>Target</th><th>Type</th><th>変更前ラベル</th><th>変更後ラベル</th></tr></thead><tbody>${
-          list.map((c) => { const [o, n] = diffPair(c.old_label, c.new_label); return `<tr><td><code>${escapeHtml(c.source)}</code></td><td><code>${escapeHtml(c.target)}</code></td><td>${escapeHtml(c.type)}</td><td>${o}</td><td>${n}</td></tr>`; }).join("")
+          list.map((c) => { const [o, n] = diffPair(c.old_label, c.new_label); return `<tr data-nid="${escapeHtml(c.source)}"><td><code>${escapeHtml(c.source)}</code></td><td><code>${escapeHtml(c.target)}</code></td><td>${escapeHtml(c.type)}</td><td>${o}</td><td>${n}</td></tr>`; }).join("")
         }</tbody></table>`;
       return;
     }
@@ -996,12 +1037,13 @@
         wrap.innerHTML = '<div class="empty-hint">該当する差分はありません。</div>';
         return;
       }
+      wrap.title = LAST_DIFF.overlay_ws ? "行をクリックすると差分ウィンドウでそのユニットを表示します" : "";
       wrap.innerHTML = viewKey === "changed_nodes"
         ? `<table class="data-table"><thead><tr><th>ユニット</th><th>項目</th><th>変更前</th><th>変更後</th></tr></thead><tbody>${
-          list.flatMap((c) => Object.entries(c.changes).map(([k, v]) => { const [o, n] = diffPair(v.old, v.new); return `<tr><td><code>${escapeHtml(c.id)}</code></td><td>${escapeHtml(k)}</td><td>${o}</td><td>${n}</td></tr>`; })).join("")
+          list.flatMap((c) => Object.entries(c.changes).map(([k, v]) => { const [o, n] = diffPair(v.old, v.new); return `<tr data-nid="${escapeHtml(c.id)}"><td><code>${escapeHtml(c.id)}</code></td><td>${escapeHtml(k)}</td><td>${o}</td><td>${n}</td></tr>`; })).join("")
         }</tbody></table>`
         : `<table class="data-table"><thead><tr><th>ユニット</th><th>移動前</th><th>移動後</th></tr></thead><tbody>${
-          list.map((m) => `<tr><td><code>${escapeHtml(m.new_id)}</code></td><td><code>${escapeHtml(m.old_parent || m.old_id)}</code></td><td><code>${escapeHtml(m.new_parent)}</code></td></tr>`).join("")
+          list.map((m) => `<tr data-nid="${escapeHtml(m.new_id)}"><td><code>${escapeHtml(m.new_id)}</code></td><td><code>${escapeHtml(m.old_parent || m.old_id)}</code></td><td><code>${escapeHtml(m.new_parent)}</code></td></tr>`).join("")
         }</tbody></table>`;
       return;
     }
@@ -1012,7 +1054,7 @@
         return;
       }
       wrap.innerHTML = `<table class="data-table"><thead><tr><th>Source</th><th>Target</th><th>Type</th></tr></thead><tbody>${
-        list.map((e) => `<tr><td><code>${escapeHtml(e.source)}</code></td><td><code>${escapeHtml(e.target)}</code></td><td>${escapeHtml(e.type)}</td></tr>`).join("")
+        list.map((e) => `<tr data-nid="${escapeHtml(e.source)}"><td><code>${escapeHtml(e.source)}</code></td><td><code>${escapeHtml(e.target)}</code></td><td>${escapeHtml(e.type)}</td></tr>`).join("")
       }</tbody></table>`;
     } else {
       const list = LAST_DIFF[viewKey] || [];
@@ -1021,7 +1063,7 @@
         return;
       }
       wrap.innerHTML = `<table class="data-table"><thead><tr><th>ノードID</th></tr></thead><tbody>${
-        list.map((n) => `<tr><td><code>${escapeHtml(n)}</code></td></tr>`).join("")
+        list.map((n) => `<tr data-nid="${escapeHtml(n)}"><td><code>${escapeHtml(n)}</code></td></tr>`).join("")
       }</tbody></table>`;
     }
   }
@@ -1154,6 +1196,10 @@
     if (SYNC) {
       SYNC.onmessage = (ev) => {
         const m = ev.data || {};
+        if (m.type === "jump") {
+          if (m.targetWs === WS && m.nodeId) focusNodeFromOtherWindow(m.nodeId);
+          return;
+        }
         if (m.ws !== WS && m.nodeId && $("#chkSyncSelect")?.checked) focusNodeFromOtherWindow(m.nodeId);
       };
     }
@@ -1164,6 +1210,7 @@
         switchTab("explorer");
         await refreshExplorerData();
         if (URL_PARAMS.get("view") === "nested") await showNested(null);
+        if (URL_PARAMS.get("focus")) await focusNodeFromOtherWindow(URL_PARAMS.get("focus"));
       }
     } catch { /* empty workspace */ }
     $("#toggleConvertGuide").addEventListener("click", () => {
@@ -1179,7 +1226,13 @@
 
     $$(".browse-btn").forEach((b) => {
       b.addEventListener("click", async () => {
-        const res = await apiFetch("/api/browse", { method: "POST", body: JSON.stringify({ mode: b.dataset.mode }) });
+        let res;
+        try {
+          res = await apiFetch("/api/browse", { method: "POST", body: JSON.stringify({ mode: b.dataset.mode }) });
+        } catch (err) {
+          alert(err.message);
+          return;
+        }
         if (res.path) {
           $(`#${b.dataset.target}`).value = res.path;
           $(`#${b.dataset.target}`).dispatchEvent(new Event("input"));
@@ -1291,8 +1344,11 @@
         const ext = ($(`#diff${side}Input`).value.split(".").pop() || "").toLowerCase();
         const guess = { json: "ir", ajs: "jp1", txt: "jp1", xlsx: "jp1-da", xlsm: "jp1-da", csv: "aauto" }[ext];
         if (guess) $(`#diff${side}Source`).value = guess;
+        updateDiffJobsVisibility(side);
         refreshDiffSheets(side);
       });
+      $(`#diff${side}Source`).addEventListener("change", () => updateDiffJobsVisibility(side));
+      updateDiffJobsVisibility(side);
     }
     $("#fileDiffMap").addEventListener("change", async () => {
       const f = $("#fileDiffMap").files?.[0];

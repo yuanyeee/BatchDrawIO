@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import stat
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -35,20 +39,73 @@ class ConvertJob:
         }
 
 
+_WORK_PREFIX = "batchdrawio_gui_"
+_ALIVE_MARKER = ".alive"  # touched while a server runs; stale work dirs of crashed runs get removed
+_STALE_SECONDS = 24 * 3600
+
+
+def default_output_root() -> Path:
+    """Where conversions go when no output folder is given: a folder that survives the GUI."""
+    env = os.environ.get("BATCHDRAWIO_OUTPUT_DIR")
+    if env:
+        return Path(env)
+    docs = Path.home() / "Documents"
+    return (docs if docs.is_dir() else Path.home()) / "BatchDrawIO_output"
+
+
+def sweep_stale_work_dirs(now: Optional[float] = None, base: Optional[Path] = None) -> list[Path]:
+    """Remove work dirs left by GUI runs that ended without cleanup (closed console, crash)."""
+    now = now or time.time()
+    removed: list[Path] = []
+    for d in Path(base or tempfile.gettempdir()).glob(f"{_WORK_PREFIX}*"):
+        # The temp dir can be shared: only delete real directories this user made, never through a
+        # link or junction someone planted under our prefix (that would delete the link's target).
+        try:
+            st = d.lstat()
+            if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or _is_junction(d):
+                continue
+            if hasattr(os, "getuid") and st.st_uid != os.getuid():
+                continue
+            marker = d / _ALIVE_MARKER
+            last = marker.lstat().st_mtime if marker.exists() else st.st_mtime
+        except OSError:
+            continue
+        if now - last > _STALE_SECONDS:
+            shown = d.resolve()  # long path form for the caller (temp may be an 8.3 short name); d is not a link
+            shutil.rmtree(d, ignore_errors=True)  # the unresolved path; rmtree does not follow links inside
+            removed.append(shown)
+    return removed
+
+
+def _is_junction(p: Path) -> bool:
+    """Windows directory junctions are not reported by S_ISLNK."""
+    check = getattr(os.path, "isjunction", None)  # Python 3.12+
+    if check is not None:
+        return bool(check(p))
+    attrs = getattr(p.lstat(), "st_file_attributes", 0)
+    return bool(attrs & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+
 class GuiState:
     """Shared thread-safe state across HTTP handler threads and background workers."""
 
-    def __init__(self, repo_root: Optional[Path] = None) -> None:
+    def __init__(self, repo_root: Optional[Path] = None, output_root: Optional[Path] = None) -> None:
         self.lock = threading.RLock()
         default_root = getattr(sys, "_MEIPASS", None)
         self.repo_root = (
             repo_root or (Path(default_root) if default_root else Path(__file__).resolve().parent.parent.parent)
         ).resolve()
         self.samples_dir = self.repo_root / "samples"
-        self.work_dir = Path(tempfile.mkdtemp(prefix="batchdrawio_gui_")).resolve()
+        sweep_stale_work_dirs()
+        # Uploaded definition files (possibly production data) live only in this temp dir,
+        # which cleanup() removes when the server stops.
+        self.work_dir = Path(tempfile.mkdtemp(prefix=_WORK_PREFIX)).resolve()
         self.uploads_dir = (self.work_dir / "uploads").resolve()
         self.uploads_dir.mkdir(parents=True, exist_ok=True)
-        self.default_out_dir = (self.work_dir / "outputs").resolve()
+        self._last_beat = 0.0
+        self.heartbeat()
+        # Results go to a lasting folder, so removing the temp dir never deletes them.
+        self.default_out_dir = Path(output_root or default_output_root()).resolve()
         self.default_out_dir.mkdir(parents=True, exist_ok=True)
 
         # One loaded graph per workspace (= browser window); "prev" keeps the one it replaced
@@ -59,6 +116,21 @@ class GuiState:
         self.allowed_dirs: set[Path] = {self.uploads_dir, self.default_out_dir}
         if self.samples_dir.exists():
             self.allowed_dirs.add(self.samples_dir.resolve())
+
+    def heartbeat(self) -> None:
+        """Mark the work dir as in use (at most every 10 minutes) so other launches don't sweep it."""
+        now = time.time()
+        if now - self._last_beat < 600:
+            return
+        self._last_beat = now
+        try:
+            (self.work_dir / _ALIVE_MARKER).touch()
+        except OSError:
+            pass
+
+    def cleanup(self) -> None:
+        """Delete the temp work dir (uploads); output folders are elsewhere and stay."""
+        shutil.rmtree(self.work_dir, ignore_errors=True)
 
     def set_graph(self, graph: JobGraph, source_label: str, ws: str = "main") -> None:
         with self.lock:
