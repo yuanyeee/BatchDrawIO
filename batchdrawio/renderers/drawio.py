@@ -710,6 +710,24 @@ def _route_orthogonal_edge(
 
     # 3. Right-to-left / backward or diagonal cases
     if tx + tw <= sx + 16 or True:
+        # Mirror of case 1: a target to the left (e.g. a snake layout's reversed row) gets a straight
+        # left-exit -> right-entry line, or one bend, before any loop over the top/bottom is tried.
+        if tx + tw + 16 <= sx:
+            p_exit, *_ = _port_coords(src_rect, "left")
+            p_entry, *_ = _port_coords(tgt_rect, "right")
+            if p_exit[1] == p_entry[1]:
+                res = _try_candidate("left", "right", [])
+                if res is not None:
+                    return res
+            mid_x = (p_exit[0] + p_entry[0]) // 2
+            for bx_base in sorted({mid_x, p_exit[0] - 24, p_entry[0] + 24}, key=lambda x: abs(x - mid_x)):
+                bx_vals, lkey = _lane_offsets("x", bx_base)
+                for bx in bx_vals:
+                    if p_entry[0] + 8 <= bx <= p_exit[0] - 8:
+                        res = _try_candidate("left", "right", [(bx, p_exit[1]), (bx, p_entry[1])], lkey)
+                        if res is not None:
+                            return res
+
         mid_y = (src_cy + tgt_cy) // 2
         y_sorted = sorted(y_corridors, key=lambda y: abs(y - mid_y))
 
@@ -1031,8 +1049,9 @@ def _build_l2_diagram(
     )
     max_rx = max((x + DRAWIO_NODE_WIDTH for x, _ in pos.values()), default=360)
     max_ry = max((y + DRAWIO_NODE_HEIGHT for _, y in pos.values()), default=160)
-    container_w = max(440, max_rx + 60)
-    container_h = max(240, max_ry + 50)
+    # Even sizes: draw.io puts a side port at exactly half the size, the router at the integer half.
+    container_w = max(440, max_rx + 60) // 2 * 2
+    container_h = max(240, max_ry + 50) // 2 * 2 + 2
     # Many neighbor nets wrap into columns (upstream-only on the left, the rest on the right).
     col_step = DRAWIO_NODE_WIDTH + 90
     nbr_rows = max(
@@ -1355,7 +1374,7 @@ def compute_nested_layout(
         place_children(kids, pad_y=header_h + 26)
         w = max(rel_pos[k.id][0] + sizes[k.id][0] for k in kids) + DRAWIO_PADDING_X
         h = max(rel_pos[k.id][1] + sizes[k.id][1] for k in kids) + 40
-        sizes[n.id] = (max(320, w), max(160, h))
+        sizes[n.id] = (max(320, w) // 2 * 2 + 2, max(160, h) // 2 * 2 + 2)  # even: see _port_coords
         return sizes[n.id]
 
     def place_children(kids: list[JobNode], pad_y: int) -> None:
