@@ -318,8 +318,16 @@
                 <option value="jp1">JP1 ajsprint</option>
                 <option value="jp1-da">JP1-DA Excel</option>
               </select>
-              <input type="text" id="diffOldInput" class="mt-8" placeholder="Old側ファイルパス" />
-              <input type="text" id="diffOldJobs" class="mt-8" placeholder="（A-AUTO時）ジョブCSVパス" />
+              <div class="path-row mt-8">
+                <input type="text" id="diffOldInput" placeholder="Old側ファイルパス" />
+                <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="diffOldInput" data-mode="file">参照</button>
+                <label class="btn btn-sm btn-outline file-pick-btn">選択<input type="file" class="diff-file-pick" data-target="#diffOldInput" hidden /></label>
+              </div>
+              <div class="path-row mt-8">
+                <input type="text" id="diffOldJobs" placeholder="（A-AUTO時）ジョブCSVパス" />
+                <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="diffOldJobs" data-mode="file">参照</button>
+                <label class="btn btn-sm btn-outline file-pick-btn">選択<input type="file" class="diff-file-pick" data-target="#diffOldJobs" hidden /></label>
+              </div>
             </div>
           </div>
 
@@ -338,8 +346,16 @@
                 <option value="jp1-da">JP1-DA Excel</option>
                 <option value="aauto">A-AUTO CSV</option>
               </select>
-              <input type="text" id="diffNewInput" class="mt-8" placeholder="New側ファイルパス" />
-              <input type="text" id="diffNewJobs" class="mt-8" placeholder="（A-AUTO時）ジョブCSVパス" />
+              <div class="path-row mt-8">
+                <input type="text" id="diffNewInput" placeholder="New側ファイルパス" />
+                <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="diffNewInput" data-mode="file">参照</button>
+                <label class="btn btn-sm btn-outline file-pick-btn">選択<input type="file" class="diff-file-pick" data-target="#diffNewInput" hidden /></label>
+              </div>
+              <div class="path-row mt-8">
+                <input type="text" id="diffNewJobs" placeholder="（A-AUTO時）ジョブCSVパス" />
+                <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="diffNewJobs" data-mode="file">参照</button>
+                <label class="btn btn-sm btn-outline file-pick-btn">選択<input type="file" class="diff-file-pick" data-target="#diffNewJobs" hidden /></label>
+              </div>
             </div>
           </div>
         </div>

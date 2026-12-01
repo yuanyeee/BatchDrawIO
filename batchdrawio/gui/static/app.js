@@ -1117,6 +1117,7 @@
         const res = await apiFetch("/api/browse", { method: "POST", body: JSON.stringify({ mode: b.dataset.mode }) });
         if (res.path) {
           $(`#${b.dataset.target}`).value = res.path;
+          $(`#${b.dataset.target}`).dispatchEvent(new Event("input"));
           if (b.dataset.target === "inputPrimaryPath" && getSelectedSource() === "jp1-da") await refreshSheets();
         }
       });
@@ -1212,6 +1213,21 @@
     // Diff controls
     $("#diffOldMode").addEventListener("change", () => { $("#diffOldFileBox").style.display = $("#diffOldMode").value === "file" ? "block" : "none"; });
     $("#diffNewMode").addEventListener("change", () => { $("#diffNewFileBox").style.display = $("#diffNewMode").value === "file" ? "block" : "none"; });
+    $$(".diff-file-pick").forEach((inp) => inp.addEventListener("change", async () => {
+      const f = inp.files?.[0];
+      if (f) {
+        await uploadBrowserFile(f, inp.dataset.target);
+        $(inp.dataset.target).dispatchEvent(new Event("input"));
+      }
+    }));
+    // Diff: pick the input type from the chosen file's extension (the default "ir" would fail on a CSV).
+    for (const side of ["Old", "New"]) {
+      $(`#diff${side}Input`).addEventListener("input", () => {
+        const ext = ($(`#diff${side}Input`).value.split(".").pop() || "").toLowerCase();
+        const guess = { json: "ir", ajs: "jp1", txt: "jp1", xlsx: "jp1-da", xlsm: "jp1-da", csv: "aauto" }[ext];
+        if (guess) $(`#diff${side}Source`).value = guess;
+      });
+    }
     $("#fileDiffMap").addEventListener("change", async () => {
       const f = $("#fileDiffMap").files?.[0];
       if (f) await uploadBrowserFile(f, "#diffIdMapPath");
