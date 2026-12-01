@@ -233,6 +233,43 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
                 if os.path.lexists(link):
                     os.rmdir(link) if os.name == "nt" else link.unlink()
 
+    def test_output_folders_are_dated_and_never_silently_overwritten(self) -> None:
+        import re as _re
+
+        src = str(REPO_ROOT / "samples" / "jp1_sample.ajs")
+
+        def convert(**extra):
+            body = {"source": "jp1", "input": src, "emit_drawio": True, "emit_mermaid": False, **extra}
+            st, _, raw = self._req("POST", "/api/convert?ws=outdir", body)
+            data = json.loads(raw.decode("utf-8"))
+            if st == 202:  # accepted: the conversion runs in the background
+                for _ in range(100):
+                    if self._json("GET", f"/api/jobs/{data['job_id']}")["status"] != "running":
+                        break
+                    time.sleep(0.05)
+            return st, data
+
+        # Blank output folder: a new, readable, dated folder per run; two runs never share one
+        st, a = convert()
+        st2, b = convert()
+        self.assertEqual((st, st2), (202, 202))
+        self.assertNotEqual(a["out_dir"], b["out_dir"])
+        self.assertRegex(Path(a["out_dir"]).name, r"^\d{8}_\d{6}_jp1_sample_run_[0-9a-f]{4}$")
+
+        # Chosen folder: first run writes, second is refused until the user decides
+        with tempfile.TemporaryDirectory() as chosen:
+            self.assertEqual(convert(out=chosen)[0], 202)
+            st, err = convert(out=chosen)
+            self.assertEqual(st, 409)
+            self.assertEqual(err["code"], "out_dir_in_use")
+            self.assertIn("drawio", err["found"])
+            st, over = convert(out=chosen, on_existing="overwrite")
+            self.assertEqual((st, Path(over["out_dir"])), (202, Path(chosen)))
+            st, sub = convert(out=chosen, on_existing="subfolder")
+            self.assertEqual(st, 202)
+            self.assertEqual(Path(sub["out_dir"]).parent, Path(chosen))
+            self.assertTrue(_re.match(r"^\d{8}_\d{6}_", Path(sub["out_dir"]).name))
+
     def test_diff_overlay_l1_edges_carry_diff_status(self) -> None:
         from batchdrawio.gui.api import _build_l1_payload
         from batchdrawio.diff import build_diff_overlay, compare_graphs

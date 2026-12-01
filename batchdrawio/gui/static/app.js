@@ -53,7 +53,9 @@
     const ctype = resp.headers.get("Content-Type") || "";
     const data = ctype.includes("application/json") ? await resp.json() : await resp.text();
     if (!resp.ok) {
-      throw new Error(data?.error || `HTTP ${resp.status}`);
+      const err = new Error(data?.error || `HTTP ${resp.status}`);
+      err.code = data?.code;
+      throw err;
     }
     return data;
   }
@@ -75,6 +77,20 @@
       w.focus();
     } else {
       DIFF_WINDOWS[ws] = openWorkspaceWindow(ws, `&view=nested&focus=${encodeURIComponent(nid)}`);
+    }
+  }
+
+  // POST that writes into an output folder: if the chosen folder already holds earlier results,
+  // ask whether to overwrite them or write into a new dated subfolder, then retry once.
+  async function postWithOutputGuard(url, payload) {
+    try {
+      return await apiFetch(url, { method: "POST", body: JSON.stringify(payload) });
+    } catch (err) {
+      if (err.code !== "out_dir_in_use") throw err;
+      const overwrite = confirm(
+        `${err.message}\n\n[OK] 上書きする\n[キャンセル] 上書きせず、その中に日時付きフォルダを作って出力する`
+      );
+      return apiFetch(url, { method: "POST", body: JSON.stringify({ ...payload, on_existing: overwrite ? "overwrite" : "subfolder" }) });
     }
   }
 
@@ -303,7 +319,7 @@
     $("#convertLogs").textContent = "変換ジョブを開始しています...";
 
     try {
-      const startRes = await apiFetch("/api/convert", { method: "POST", body: JSON.stringify(payload) });
+      const startRes = await postWithOutputGuard("/api/convert", payload);
       CURRENT_OUT_DIR = startRes.out_dir;
       const poll = setInterval(async () => {
         try {
@@ -1100,10 +1116,7 @@
 
   async function exportDaFiles() {
     try {
-      const res = await apiFetch("/api/da/export", {
-        method: "POST",
-        body: JSON.stringify({ out_dir: $("#convOutDir").value.trim() || "" }),
-      });
+      const res = await postWithOutputGuard("/api/da/export", { out_dir: $("#convOutDir").value.trim() || "" });
       const box = $("#daExportLinks");
       box.innerHTML = "";
       const a1 = document.createElement("a");

@@ -12,6 +12,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -920,6 +921,51 @@ def _graph_summary_payload(graph: JobGraph, source_label: str) -> dict[str, Any]
 
 
 _WS_RE = re.compile(r"[A-Za-z0-9_-]{1,40}")
+
+# What each operation writes into its output folder (used to warn before overwriting earlier results).
+_OUTPUT_NAMES = {
+    "run": ("drawio", "mermaid", "ir.json", "ledger.csv", "jp1_da"),
+    "diff": ("diff_report.md", "diff_report.json", "diff_changes.csv", "diff_overview.drawio"),
+    "da": ("jp1_da",),
+}
+
+
+class OutputDirInUse(Exception):
+    """The chosen output folder already holds results of the same kind."""
+
+    def __init__(self, path: Path, found: list[str]) -> None:
+        super().__init__(f"出力先に前回の出力があります: {path}（{', '.join(found)}）")
+        self.path = path
+        self.found = found
+
+
+def _new_run_dir(parent: Path, kind: str, label: str) -> Path:
+    """A fresh, readable output folder: <date_time>_<input name>_<kind>_<4 random>."""
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    stem = re.sub(r"[^\w.-]+", "_", Path(label).stem if label else "").strip("_.")[:40]
+    name = "_".join(p for p in (stamp, stem, kind) if p)
+    while True:
+        d = parent / f"{name}_{uuid.uuid4().hex[:4]}"
+        try:
+            d.mkdir(parents=True)  # exist_ok=False: two tabs can never get the same folder
+            return d
+        except FileExistsError:
+            continue
+
+
+def _resolve_out_dir(state: GuiState, raw: str, kind: str, label: str, on_existing: str) -> Path:
+    """Blank -> new dated folder under the default root. Chosen folder with earlier results of this
+    kind -> refuse unless the user said "overwrite" or "subfolder" (a new dated folder inside it)."""
+    if not raw:
+        return _new_run_dir(state.default_out_dir, kind, label)
+    out = Path(raw)
+    found = [n for n in _OUTPUT_NAMES[kind] if (out / n).exists()]
+    if found and on_existing == "subfolder":
+        return _new_run_dir(out, kind, label)
+    if found and on_existing != "overwrite":
+        raise OutputDirInUse(out, found)
+    out.mkdir(parents=True, exist_ok=True)
+    return out
 _BROWSE_LOCK = threading.Lock()  # Tk dialogs from two request threads at once can hang Tk
 
 
@@ -1049,9 +1095,9 @@ def handle_api(
             input_path = str(body.get("input") or "")
             if not source or not input_path:
                 return _json_resp(400, {"error": "入力形式と入力ファイルを指定してください"})
-            out_dir_raw = str(body.get("out") or "").strip()
-            out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"run_{uuid.uuid4().hex[:6]}")
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = _resolve_out_dir(
+                state, str(body.get("out") or "").strip(), "run", Path(input_path).name, str(body.get("on_existing") or "")
+            )
             state.register_allowed_dir(out_dir)
 
             job = state.create_job(str(out_dir))
@@ -1353,8 +1399,9 @@ def handle_api(
                 state.set_graph(overlay_graph, f"差分: {old_label} → {new_label}", overlay_ws)
                 resp["overlay_ws"] = overlay_ws
 
-            out_dir_raw = str(body.get("out_dir") or "").strip()
-            out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"diff_{uuid.uuid4().hex[:6]}")
+            out_dir = _resolve_out_dir(
+                state, str(body.get("out_dir") or "").strip(), "diff", new_label, str(body.get("on_existing") or "")
+            )
             state.register_allowed_dir(out_dir)
             md_path, json_path = write_diff_report(result, out_dir)
             resp["report_files"] = {
@@ -1393,11 +1440,12 @@ def handle_api(
             })
 
         if method == "POST" and path == "/api/da/export":
-            graph, _ = state.get_graph(ws)
+            graph, g_label = state.get_graph(ws)
             if graph is None:
                 return _json_resp(400, {"error": "グラフが読み込まれていません"})
-            out_dir_raw = str(body.get("out_dir") or "").strip()
-            out_dir = Path(out_dir_raw) if out_dir_raw else (state.default_out_dir / f"da_{uuid.uuid4().hex[:6]}")
+            out_dir = _resolve_out_dir(
+                state, str(body.get("out_dir") or "").strip(), "da", g_label.split(": ")[-1], str(body.get("on_existing") or "")
+            )
             state.register_allowed_dir(out_dir)
             xlsx_p, csv_p = render_jp1_da(graph, out_dir)
             return _json_resp(200, {
@@ -1447,6 +1495,8 @@ def handle_api(
             return _json_resp(200, {"opened": str(target)})
 
         return _json_resp(404, {"error": f"APIエンドポイントが見つかりません: {method} {path}"})
+    except OutputDirInUse as exc:
+        return _json_resp(409, {"error": str(exc), "code": "out_dir_in_use", "path": str(exc.path), "found": exc.found})
     except FileNotFoundError as exc:
         return _json_resp(404, {"error": str(exc)})
     except KeyError as exc:
