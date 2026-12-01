@@ -76,6 +76,14 @@ class GuiState:
             cur = self.workspaces.get(ws) or {}
             return cur.get("graph"), cur.get("label", "")
 
+    def prune_workspaces(self, prefix: str, keep: int) -> None:
+        """Drop all but the newest `keep` workspaces whose id starts with `prefix` (dicts keep insertion order)."""
+        with self.lock:
+            ids = [w for w in self.workspaces if w.startswith(prefix)]
+            for old in ids[: max(0, len(ids) - keep)]:
+                del self.workspaces[old]
+                self.l2_cache = {k: v for k, v in self.l2_cache.items() if k[0] != old}
+
     def get_previous(self, ws: str = "main") -> tuple[Optional[JobGraph], str]:
         with self.lock:
             cur = self.workspaces.get(ws) or {}

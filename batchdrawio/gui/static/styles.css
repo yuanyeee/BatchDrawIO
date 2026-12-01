@@ -375,3 +375,10 @@ input[type="text"], input[type="number"], select {
 .map-grid { display: grid; grid-template-columns: 120px 1fr; gap: 6px; align-items: center; font-size: 12px; }
 mark.diff-old { background: #fadbd8; color: #922b21; text-decoration: line-through; padding: 0 1px; }
 mark.diff-new { background: #d5f5e3; color: #145a32; padding: 0 1px; }
+.status-banner-diff { margin: 8px 0; padding: 8px 10px; border-radius: 6px; border: 1px solid; font-size: 12px; }
+.status-banner-diff ul { margin: 4px 0 0 16px; padding: 0; }
+.status-banner-diff.diff-added { background: #d5f5e3; border-color: #1e8449; color: #145a32; }
+.status-banner-diff.diff-removed { background: #fadbd8; border-color: #c0392b; color: #922b21; }
+.status-banner-diff.diff-changed { background: #fdebd0; border-color: #d35400; color: #873600; }
+.status-banner-diff.diff-moved { background: #d6eaf8; border-color: #1f618d; color: #154360; }
+.auth-help-banner { position: sticky; top: 0; z-index: 1000; padding: 10px 16px; background: #fdecea; color: #7f1d1d; border-bottom: 2px solid #dc2626; font-size: 13px; }

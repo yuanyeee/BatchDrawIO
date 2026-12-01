@@ -177,11 +177,14 @@ def _build_l1_payload(graph: JobGraph, hide_deprecated: bool = False) -> dict[st
     l1_edges: list[dict[str, Any]] = []
     raw_l1_edges: list[JobEdge] = []
     seen_l1: set[tuple[str, str, str]] = set()
+    l1_diff: dict[tuple[str, str, str], set[str]] = {}
     for e in graph.edges:
         s_net = _resolve_root_net(graph, e.source_id)
         t_net = _resolve_root_net(graph, e.target_id)
         if not (s_net and t_net and s_net != t_net):
             continue
+        if e.metadata.get("diff_status"):
+            l1_diff.setdefault((s_net, t_net, e.label), set()).add(str(e.metadata["diff_status"]))
         if hide_deprecated:
             sn = graph.nodes.get(s_net)
             tn = graph.nodes.get(t_net)
@@ -203,7 +206,14 @@ def _build_l1_payload(graph: JobGraph, hide_deprecated: bool = False) -> dict[st
                 "edge_type": EdgeType.CROSS_NET.value,
                 "label": e.label,
                 "deprecated": is_dep_edge,
+                "key": key,
             })
+    for item in l1_edges:
+        st = l1_diff.get(item.pop("key"), set())
+        # all underlying edges added/removed -> same status; any other mix with a change -> changed
+        status = next(iter(st)) if len(st) == 1 else ("changed" if st - {"same"} else "same")
+        if st and status != "same":
+            item["metadata"] = {"diff_status": status}
 
     group_boxes: list[dict[str, Any]] = []
     net_boxes: list[dict[str, Any]] = []
@@ -321,14 +331,14 @@ def _layout_l2_neighbors(
     col_step = DEFAULT_NODE_WIDTH + 60
     rows = max(3, (container_h - 20) // 90, math.ceil(math.sqrt(2 * max(len(left_ids), len(right_ids), 1))))
     left_cols = math.ceil(len(left_ids) / rows)
-    container_x = 40 + left_cols * col_step + 20 if left_ids else 40
+    container_x = 40 + left_cols * col_step if left_ids else 40  # 60px gap each side, like the right
     net_right = container_x + container_w
     bus_y = 24  # corridor above every box
 
     place: dict[str, tuple[int, int, int, str]] = {}  # id -> (x, y, column, side)
     for idx, nid in enumerate(left_ids):
         col, row = divmod(idx, rows)
-        place[nid] = (container_x - 20 - DEFAULT_NODE_WIDTH - col * col_step, 52 + row * 90, col, "left")
+        place[nid] = (container_x - 60 - DEFAULT_NODE_WIDTH - col * col_step, 52 + row * 90, col, "left")
     for idx, nid in enumerate(right_ids):
         col, row = divmod(idx, rows)
         place[nid] = (net_right + 60 + col * col_step, 52 + row * 90, col, "right")
@@ -351,11 +361,13 @@ def _layout_l2_neighbors(
     def bus_points(nid: str) -> list[list[int]]:
         px, py, col, side = place[nid]
         ty = py + DEFAULT_NODE_HEIGHT // 2
-        sy = 40 + 14
+        # Meet the frame's side (below its title bar) level with the neighbor when possible: a straight line.
+        body_top, body_bottom = 40 + 40, 40 + container_h - 15
+        sy = min(max(ty, body_top), body_bottom) if col == 0 else body_top
         if side == "right":
             sx, near, trunk, tx = net_right, net_right + 30, px - 30, px
         else:
-            sx, near, trunk, tx = container_x, container_x - 10, px + DEFAULT_NODE_WIDTH + 30, px + DEFAULT_NODE_WIDTH
+            sx, near, trunk, tx = container_x, container_x - 30, px + DEFAULT_NODE_WIDTH + 30, px + DEFAULT_NODE_WIDTH
         pts = [(sx, sy), (near, sy)]
         if col > 0:
             pts += [(near, bus_y), (trunk, bus_y)]
@@ -1322,6 +1334,7 @@ def handle_api(
             if result.mode == "same":
                 # The colored diff view lives in its own workspace so it can open in a new window.
                 overlay_ws = f"diff-{uuid.uuid4().hex[:8]}"
+                state.prune_workspaces("diff-", keep=4)  # with the new one: the last 5 diff views stay open
                 state.set_graph(build_diff_overlay(old_g, new_g, result), f"差分: {old_label} → {new_label}", overlay_ws)
                 resp["overlay_ws"] = overlay_ws
 

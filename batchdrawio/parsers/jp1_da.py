@@ -299,6 +299,7 @@ def parse_jp1_da(
             full_cmd = cmd_val or watch_val
 
         da_fields: list[dict[str, str]] = []
+        promoted = {i: k for k, i in col_idx.items()}  # column -> canonical field (host, command, ...)
         for c_idx, raw_val in enumerate(row):
             val = raw_val.strip()
             if not val:
@@ -308,7 +309,10 @@ def parse_jp1_da(
             if hdr in _DA_FIELD_SKIP_HEADERS or disp in _DA_FIELD_SKIP_HEADERS:
                 continue
             sec = sections[c_idx] if c_idx < len(sections) else ""
-            da_fields.append({"section": sec, "label": disp or f"Col{c_idx + 1}", "value": val})
+            entry = {"section": sec, "label": disp or f"Col{c_idx + 1}", "value": val}
+            if c_idx in promoted:
+                entry["field"] = promoted[c_idx]
+            da_fields.append(entry)
 
         meta: dict[str, object] = {
             "jp1_ty": ty_code,

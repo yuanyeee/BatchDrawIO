@@ -363,6 +363,31 @@ class TestBatchDrawIOPipeline(unittest.TestCase):
         self.assertIn("変更: host", page)  # changed field names are written on the box
         self.assertIn("strokeColor=#d35400", page)  # relabeled edge / changed unit in orange
 
+    def test_jp1_da_generation_diff_counts_promoted_columns_once(self) -> None:
+        old = parse_jp1_da(SAMPLES_DIR / "jp1_da_sample.xlsx")
+        new = JobGraph.from_json(old.to_json())
+        nid = next(i for i, n in new.nodes.items() if n.metadata.get("host"))
+        meta = new.nodes[nid].metadata
+        meta["host"] = "AGENT_NEW"
+        for f in meta["da_fields"]:
+            if f.get("field") == "host":  # the same Excel cell, as a re-read workbook would give
+                f["value"] = "AGENT_NEW"
+        meta["command"] = "run.sh | tee log\nnext"
+        meta["da_pos_x"] = 9999  # box moved in DA: layout only
+        d = compare_graphs(old, new)
+        self.assertEqual(d.mode, "same")
+        changed = {c["id"]: set(c["changes"]) for c in d.changed_nodes}
+        self.assertEqual(changed, {nid: {"host", "command"}})
+
+        # JP1 ajsprint and JP1-DA are the same family: auto picks a generation diff
+        self.assertEqual(compare_graphs(parse_jp1_file(SAMPLES_DIR / "jp1_sample.ajs"), old).mode, "same")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            md_path, _ = write_diff_report(d, tmp)
+            row = next(l for l in md_path.read_text(encoding="utf-8").splitlines() if "| command |" in l)
+            self.assertIn("run.sh \\| tee log<br>next", row)  # pipe and newline cannot break the table
+            self.assertEqual(row.count(" | "), 3)
+
     def test_scale_1200_jobs_end_to_end(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

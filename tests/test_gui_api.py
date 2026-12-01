@@ -140,6 +140,25 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         st, _, _ = self._req("POST", "/api/diff?ws=winB", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
         self.assertEqual(st, 400)  # winB was loaded only once
 
+        # Only the latest diff views stay in memory
+        for _ in range(6):
+            self._json("POST", "/api/diff?ws=winA", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
+        diff_ws = [w for w in self._json("GET", "/api/workspaces")["workspaces"] if w["id"].startswith("diff-")]
+        self.assertEqual(len(diff_ws), 5)
+
+    def test_diff_overlay_l1_edges_carry_diff_status(self) -> None:
+        from batchdrawio.gui.api import _build_l1_payload
+        from batchdrawio.diff import build_diff_overlay, compare_graphs
+        from tests.diff_fixtures import aauto_generations
+
+        old, new = aauto_generations()
+        new.edges = [e for e in new.edges if not (e.source_id == "NET_NIGHT_ACCT" and e.target_id == "NET_MONTH_RPT")]
+        overlay = build_diff_overlay(old, new, compare_graphs(old, new))
+        l1 = _build_l1_payload(overlay)
+        status = {(e["source_id"], e["target_id"]): (e.get("metadata") or {}).get("diff_status") for e in l1["edges"]}
+        self.assertEqual(status[("NET_NIGHT_ACCT", "NET_MONTH_RPT")], "removed")
+        self.assertIsNone(status[("NET_DAILY_SALES", "NET_NIGHT_ACCT")])  # unchanged edges stay plain
+
     def test_impact_follows_net_level_dependencies_and_nested_focus(self) -> None:
         # A-AUTO links nets (NET_NIGHT_ACCT -> NET_MONTH_RPT), not jobs: a job must inherit them.
         self._json("POST", "/api/load-sample", {"sample": "aauto"})
@@ -168,7 +187,12 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
 
         for e in l2["edges"]:
             if "NET_NIGHT_ACCT" in (e["source_id"], e["target_id"]):
-                self.assertGreaterEqual(len(e["points"]), 2)  # bus-routed to the net frame
+                pts = e["points"]  # bus-routed to the net frame
+                self.assertGreaterEqual(len(pts), 2)
+                for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+                    self.assertTrue(x1 == x2 or y1 == y2, pts)  # no slanted segments
+        left = next(n for n in l2["external_nodes"] if n["id"] == "NET_DAILY_SALES")
+        self.assertEqual(l2["net"]["x"] - (left["x"] + left["width"]), 60)  # same gap as on the right
 
         # "関連のみ抽出" L2 uses the same left/right placement and bus routes
         slip = urllib.parse.quote("NET_NIGHT_ACCT/CREATE_SLIP", safe="")

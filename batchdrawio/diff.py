@@ -87,7 +87,12 @@ def _normalize_id(raw_id: str, id_map: dict[str, str]) -> str:
 
 
 # Derived/explanatory fields that change whenever their source field changes (noise in a diff).
-_IGNORED_META = {"status_detail", "exec_class_desc", "ty_desc", "from_jcl_list", "jp1_path", "original_net_id"}
+_IGNORED_META = {
+    "status_detail", "exec_class_desc", "ty_desc", "from_jcl_list", "jp1_path", "original_net_id",
+    "da_pos_x", "da_pos_y", "da_size_x", "da_size_y",  # JP1-DA box position/size: layout only
+}
+# Systems whose ids line up, so "auto" treats them as generations of the same thing.
+_SYSTEM_FAMILY = {"jp1-da": "jp1"}
 
 
 def _flat_meta(node: JobNode) -> dict[str, str]:
@@ -101,6 +106,8 @@ def _flat_meta(node: JobNode) -> dict[str, str]:
                     out[f"{k}.{kk}"] = json.dumps(vv, ensure_ascii=False) if isinstance(vv, (dict, list)) else str(vv)
         elif isinstance(v, list) and v and all(isinstance(x, dict) and "label" in x for x in v):
             for x in v:
+                if x.get("field"):  # JP1-DA column already compared as a top-level field (host, command, ...)
+                    continue
                 key = f"{k}.{x['label']}"
                 n = 2
                 while key in out:  # the same attribute can repeat (e.g. several eun=)
@@ -193,7 +200,9 @@ def compare_graphs(
     """
     mapping = id_map or {}
     if mode == "auto":
-        same = old_graph.source_system == new_graph.source_system and old_graph.source_system != "unknown"
+        fam_old = _SYSTEM_FAMILY.get(old_graph.source_system, old_graph.source_system)
+        fam_new = _SYSTEM_FAMILY.get(new_graph.source_system, new_graph.source_system)
+        same = fam_old == fam_new and fam_old != "unknown"
         mode = "same" if same else "cross"
     if mode == "same":
         return _compare_same_system(old_graph, new_graph, mapping)
@@ -283,6 +292,11 @@ def build_diff_overlay(old_graph: JobGraph, new_graph: JobGraph, diff: DiffResul
     return g
 
 
+def _md(value: Any) -> str:
+    """Make a value safe inside a Markdown table cell."""
+    return str(value).replace("\\", "\\\\").replace("|", "\\|").replace("\r\n", "<br>").replace("\n", "<br>")
+
+
 def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path]:
     dest = Path(out_dir)
     dest.mkdir(parents=True, exist_ok=True)
@@ -347,18 +361,18 @@ def write_diff_report(diff: DiffResult, out_dir: str | Path) -> tuple[Path, Path
         if diff.moved_nodes:
             md_lines.extend(["## 移動ノード（所属グループ／ネットの変更）", "", "| ユニット | 移動前 | 移動後 |", "| :--- | :--- | :--- |"])
             for m in diff.moved_nodes:
-                md_lines.append(f"| `{m['new_id']}` | `{m['old_parent'] or m['old_id']}` | `{m['new_parent']}` |")
+                md_lines.append(f"| `{_md(m['new_id'])}` | `{_md(m['old_parent'] or m['old_id'])}` | `{_md(m['new_parent'])}` |")
             md_lines.append("")
         if diff.changed_nodes:
             md_lines.extend(["## 変更ノード（属性の変更）", "", "| ユニット | 項目 | 変更前 | 変更後 |", "| :--- | :--- | :--- | :--- |"])
             for c in diff.changed_nodes:
                 for k, v in c["changes"].items():
-                    md_lines.append(f"| `{c['id']}` | {k} | {v['old']} | {v['new']} |")
+                    md_lines.append(f"| `{_md(c['id'])}` | {_md(k)} | {_md(v['old'])} | {_md(v['new'])} |")
             md_lines.append("")
         if diff.changed_edges:
             md_lines.extend(["## ラベル変更エッジ", "", "| Source | Target | Type | 変更前 | 変更後 |", "| :--- | :--- | :--- | :--- | :--- |"])
             for c in diff.changed_edges:
-                md_lines.append(f"| `{c['source']}` | `{c['target']}` | `{c['type']}` | {c['old_label']} | {c['new_label']} |")
+                md_lines.append(f"| `{_md(c['source'])}` | `{_md(c['target'])}` | `{c['type']}` | {_md(c['old_label'])} | {_md(c['new_label'])} |")
             md_lines.append("")
         # Flat change list for Excel / Google Sheets reviewers (BOM so Excel reads it as UTF-8).
         rows = [["種別", "ID", "項目", "変更前", "変更後"]]

@@ -1,13 +1,26 @@
 /* BatchDrawIO Local Web UI Controller */
 
 (() => {
+  // The token comes in the launch URL (#token=...). Keep it in localStorage (this origin only) so a
+  // tab reopened from the plain http://127.0.0.1:PORT/ address still works while the server runs.
   let AUTH_TOKEN = "";
   if (location.hash.startsWith("#token=")) {
     AUTH_TOKEN = decodeURIComponent(location.hash.slice("#token=".length));
-    sessionStorage.setItem("batchdrawio_token", AUTH_TOKEN);
+    localStorage.setItem("batchdrawio_token", AUTH_TOKEN);
     history.replaceState(null, "", location.pathname + location.search);
   } else {
-    AUTH_TOKEN = sessionStorage.getItem("batchdrawio_token") || "";
+    AUTH_TOKEN = localStorage.getItem("batchdrawio_token") || sessionStorage.getItem("batchdrawio_token") || "";
+  }
+
+  function showAuthHelp() {
+    if (document.getElementById("authHelpBanner")) return;
+    const div = document.createElement("div");
+    div.id = "authHelpBanner";
+    div.className = "auth-help-banner";
+    div.innerHTML = "<strong>サーバーとの接続が認証されていません。</strong> " +
+      "GUIを起動したコマンドプロンプト（黒い画面）に表示されている <code>#token=...</code> 付きのURLを開き直してください。" +
+      "コマンドプロンプトを閉じた場合は、<code>start_gui.bat</code> をもう一度起動してください。";
+    document.body.prepend(div);
   }
 
   // Each window owns a workspace on the local server (?ws=...), so several datasets can be open at once.
@@ -36,6 +49,7 @@
     }
     const wsUrl = `${url}${url.includes("?") ? "&" : "?"}ws=${encodeURIComponent(WS)}`;
     const resp = await fetch(wsUrl, Object.assign({}, opts, { headers }));
+    if (resp.status === 403) showAuthHelp();
     const ctype = resp.headers.get("Content-Type") || "";
     const data = ctype.includes("application/json") ? await resp.json() : await resp.text();
     if (!resp.ok) {
@@ -69,10 +83,29 @@
       };
       if (cur && cur.has_prev) add("previous", `このウィンドウの前回読込分（${cur.prev_label}）`);
       for (const w of list) {
-        if (w.id !== WS) add(`ws:${w.id}`, `別ウィンドウ: ${w.label}`);
+        // diff views are results, not inputs to compare
+        if (w.id !== WS && !w.id.startsWith("diff-")) add(`ws:${w.id}`, `別ウィンドウ: ${w.label}`);
       }
       if ([...box.options].some((o) => o.value === keep)) box.value = keep;
     }
+  }
+
+  // JP1-DA Excel in the Diff tab: offer the workbook's sheets (blank = first sheet, as before).
+  async function refreshDiffSheets(side) {
+    const path = $(`#diff${side}Input`).value.trim();
+    const sel = $(`#diff${side}Sheet`);
+    sel.innerHTML = '<option value="">（先頭シート）</option>';
+    sel.style.display = "none";
+    if (!/\.(xlsx|xlsm)$/i.test(path)) return;
+    try {
+      const res = await apiFetch("/api/csv-headers", { method: "POST", body: JSON.stringify({ path }) });
+      for (const name of res.sheets || []) {
+        const o = document.createElement("option");
+        o.value = name; o.textContent = `シート: ${name}`;
+        sel.appendChild(o);
+      }
+      sel.style.display = "";
+    } catch { /* unreadable path: keep the default */ }
   }
 
   function switchTab(tabName) {
@@ -553,6 +586,15 @@
       ? `<div class="status-banner-deprecated"><strong>${escapeHtml(m.status_label || "旧マスタ / 削除まち")}</strong><div>${escapeHtml(m.status_detail || "灰色の行は旧マスタになります。今は使用されていません。")}</div></div>`
       : "";
 
+    const diffLabels = { added: "追加", removed: "削除", changed: "変更", moved: "移動" };
+    const diffBanner = diffLabels[m.diff_status]
+      ? `<div class="status-banner-diff diff-${escapeHtml(m.diff_status)}"><strong>差分: ${diffLabels[m.diff_status]}</strong>${
+        m.diff_moved_from ? `<div>移動元: <code>${escapeHtml(m.diff_moved_from)}</code></div>` : ""
+      }${
+        m.diff_changes ? `<ul>${String(m.diff_changes).split("; ").map((c) => `<li>${escapeHtml(c)}</li>`).join("")}</ul>` : ""
+      }</div>`
+      : "";
+
     const srcSys = detail.source_system || CURRENT_SOURCE_SYSTEM || "aauto";
     const isAauto = srcSys === "aauto";
     let detailSpecificHtml = "";
@@ -700,6 +742,7 @@
     body.innerHTML = `
       <div><strong>${escapeHtml(detail.name)}</strong> ${warnBadges.join(" ")}</div>
       <div class="muted">${escapeHtml(detail.id)}</div>
+      ${diffBanner}
       ${depBanner}
       <div class="btn-group mt-8">
         <button id="btnTraceImpactDown" class="btn btn-xs btn-outline">このジョブの下流影響を見る</button>
@@ -854,6 +897,7 @@
       source: $(`#${prefix}Source`).value,
       input: $(`#${prefix}Input`).value.trim(),
       jobs: $(`#${prefix}Jobs`).value.trim() || null,
+      sheet: $(`#${prefix}Sheet`).value || null,
     };
   }
 
@@ -1247,6 +1291,7 @@
         const ext = ($(`#diff${side}Input`).value.split(".").pop() || "").toLowerCase();
         const guess = { json: "ir", ajs: "jp1", txt: "jp1", xlsx: "jp1-da", xlsm: "jp1-da", csv: "aauto" }[ext];
         if (guess) $(`#diff${side}Source`).value = guess;
+        refreshDiffSheets(side);
       });
     }
     $("#fileDiffMap").addEventListener("change", async () => {

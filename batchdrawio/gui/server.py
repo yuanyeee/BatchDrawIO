@@ -153,6 +153,8 @@ def run_gui_server(port: int = 8765, open_browser: bool = True) -> int:
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/#token={server.auth_token}"
     print(f"BatchDrawIO GUI 起動完了: http://127.0.0.1:{actual_port}/")
+    print("ブラウザのタブを閉じた場合は、次のURLを開き直してください（このウィンドウを閉じるまで有効）:")
+    print(f"  {url}")
     print("終了するには Ctrl+C を押してください。")
 
     if open_browser:

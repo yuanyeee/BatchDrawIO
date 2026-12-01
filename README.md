@@ -91,7 +91,7 @@ python -m batchdrawio diff --old demo_output/aauto/ir.json --new demo_output/jp1
 
 ### 4b. 世代比較（A-AUTO ⇔ A-AUTO / JP1 ⇔ JP1）
 
-同じシステムの新旧 `ir.json` を渡すと自動で世代比較になり、ID完全一致で照合したうえで **追加・削除・変更（コマンド等の属性）・移動（所属グループ／ネットの変更）** を検出します。
+同じシステムの新旧 `ir.json` を渡すと（JP1 ajsprint と JP1-DA の組み合わせも同じシステムとして扱います）自動で世代比較になり、ID完全一致で照合したうえで **追加・削除・変更（コマンド等の属性）・移動（所属グループ／ネットの変更）** を検出します。
 
 ```powershell
 python -m batchdrawio diff --old ir_1129.json --new ir_1201.json --out demo_output/gen_diff
