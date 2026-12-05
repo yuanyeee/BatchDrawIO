@@ -964,6 +964,10 @@
   function showDiffResult(res) {
     {
       LAST_DIFF = res;
+      $("#diffRestoredNote").style.display = res.restored_from ? "" : "none";
+      $("#diffRestoredNote").textContent = res.restored_from
+        ? `出力履歴から復元: ${res.restored_from}${res.mode === "same" && !res.overlay_ws ? "（この結果は差分図データを保存する前に作られたため、図は表示できません。diff_overview.drawio があればダウンロードできます）" : ""}`
+        : "";
       $("#diffResultArea").style.display = "block";
       const s = res.summary;
       $("#diffKpiGrid").innerHTML = `
@@ -1073,7 +1077,9 @@
           <td>${files}</td>
           <td class="nowrap">
             <button class="btn btn-xs btn-outline" data-act="open">フォルダ</button>
-            <button class="btn btn-xs btn-outline" data-act="load" ${it.has_ir ? "" : "disabled"}>探索で開く</button>
+            ${it.kind === "diff"
+              ? '<button class="btn btn-xs btn-outline" data-act="diff">Diffで開く</button>'
+              : `<button class="btn btn-xs btn-outline" data-act="load" ${it.has_ir ? "" : "disabled"}>探索で開く</button>`}
             <button class="btn btn-xs btn-outline" data-act="trash">ごみ箱へ</button>
           </td>
         </tr>`;
@@ -1105,6 +1111,10 @@
         updateLoadedBadge(res.summary);
         switchTab("explorer");
         await refreshExplorerData();
+      } else if (act === "diff") {
+        const res = await apiFetch("/api/history/diff", { method: "POST", body: JSON.stringify({ path: p }) });
+        switchTab("diff");
+        showDiffResult(res);
       } else if (act === "trash") {
         if (!confirm(`次の出力フォルダをごみ箱に移動しますか？（ごみ箱から元に戻せます）\n\n${item ? item.name : p}`)) return;
         await apiFetch("/api/history/trash", { method: "POST", body: JSON.stringify({ path: p }) });

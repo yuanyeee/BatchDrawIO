@@ -1007,6 +1007,28 @@ def _history_entry(d: Path) -> dict[str, Any]:
     return entry
 
 
+DIFF_OVERLAY_NAME = "diff_ir.json"  # the colored diff graph, kept so the diff view can be reopened later
+
+
+def _diff_report_files(out_dir: Path) -> dict[str, str]:
+    files = {"out_dir": str(out_dir)}
+    for key, name in (("md", "diff_report.md"), ("json", "diff_report.json"),
+                      ("csv", "diff_changes.csv"), ("drawio", "diff_overview.drawio")):
+        p = out_dir / name
+        if p.is_file():
+            files[f"{key}_path"] = str(p)
+            files[f"{key}_download"] = f"/api/download?path={quote(str(p))}"
+    return files
+
+
+def _open_diff_view(state: GuiState, overlay: JobGraph, label: str) -> str:
+    """Put a diff overlay in its own workspace, so it can open in a new window (last 5 kept)."""
+    overlay_ws = f"diff-{uuid.uuid4().hex[:8]}"
+    state.prune_workspaces("diff-", keep=4)
+    state.set_graph(overlay, label, overlay_ws)
+    return overlay_ws
+
+
 def _history_dir(state: GuiState, raw: str) -> Path:
     """An output-history folder named by the client: must be a real folder directly in the output root."""
     p = Path(raw)
@@ -1047,7 +1069,9 @@ class OutputDirInUse(Exception):
 def _new_run_dir(parent: Path, kind: str, label: str) -> Path:
     """A fresh, readable output folder: <date_time>_<input name>_<kind>_<4 random>."""
     stamp = time.strftime("%Y%m%d_%H%M%S")
-    stem = re.sub(r"[^\w.-]+", "_", Path(label).stem if label else "").strip("_.")[:40]
+    stem = re.sub(r"[^\w.-]+", "_", Path(label).stem if label else "").strip("_.")
+    # a history folder as input (comparing two runs): keep only its input name, not its date/kind suffix
+    stem = re.sub(r"^\d{8}_\d{6}_|_(?:run|diff|da)_[0-9a-f]{4}$", "", stem)[:40]
     name = "_".join(p for p in (stamp, stem, kind) if p)
     while True:
         d = parent / f"{name}_{uuid.uuid4().hex[:4]}"
@@ -1524,31 +1548,18 @@ def handle_api(
             resp = result.to_dict()
             overlay_graph: Optional[JobGraph] = None
             if result.mode == "same":
-                # The colored diff view lives in its own workspace so it can open in a new window.
-                overlay_ws = f"diff-{uuid.uuid4().hex[:8]}"
-                state.prune_workspaces("diff-", keep=4)  # with the new one: the last 5 diff views stay open
                 overlay_graph = build_diff_overlay(old_g, new_g, result)
-                state.set_graph(overlay_graph, f"差分: {old_label} → {new_label}", overlay_ws)
-                resp["overlay_ws"] = overlay_ws
+                resp["overlay_ws"] = _open_diff_view(state, overlay_graph, f"差分: {old_label} → {new_label}")
 
             out_dir = _resolve_out_dir(
                 state, str(body.get("out_dir") or "").strip(), "diff", new_label, str(body.get("on_existing") or "")
             )
             state.register_allowed_dir(out_dir)
-            md_path, json_path = write_diff_report(result, out_dir)
-            resp["report_files"] = {
-                "out_dir": str(out_dir),
-                "md_path": str(md_path),
-                "json_path": str(json_path),
-                "md_download": f"/api/download?path={quote(str(md_path))}",
-                "json_download": f"/api/download?path={quote(str(json_path))}",
-            }
-            csv_path = out_dir / "diff_changes.csv"
-            if csv_path.exists():
-                resp["report_files"]["csv_download"] = f"/api/download?path={quote(str(csv_path))}"
+            write_diff_report(result, out_dir)
             if overlay_graph is not None:
-                page = write_diff_drawio(overlay_graph, out_dir)
-                resp["report_files"]["drawio_download"] = f"/api/download?path={quote(str(page))}"
+                write_diff_drawio(overlay_graph, out_dir)
+                (out_dir / DIFF_OVERLAY_NAME).write_text(overlay_graph.to_json(indent=None), encoding="utf-8")
+            resp["report_files"] = _diff_report_files(out_dir)
             sides = [body.get("old") or {}, body.get("new") or {}]
             _write_manifest(
                 out_dir,
@@ -1644,6 +1655,23 @@ def handle_api(
             label = f"履歴: {d.name}"
             state.set_graph(graph, label, ws)
             return _json_resp(200, {"summary": _graph_summary_payload(graph, label)})
+
+        if method == "POST" and path == "/api/history/diff":
+            # Rebuild the Diff tab from a past diff folder: tables from diff_report.json, and the colored
+            # view from diff_ir.json when the run saved one (diffs made before it existed: tables only).
+            d = _history_dir(state, str(body.get("path") or ""))
+            report = d / "diff_report.json"
+            if not report.is_file():
+                raise ValueError("この出力には diff_report.json がないため、Diff画面に復元できません")
+            resp = json.loads(report.read_text(encoding="utf-8"))
+            resp.setdefault("mode", "cross")
+            resp["report_files"] = _diff_report_files(d)
+            resp["restored_from"] = d.name
+            overlay_file = d / DIFF_OVERLAY_NAME
+            if overlay_file.is_file():
+                overlay = JobGraph.from_json(overlay_file.read_text(encoding="utf-8"))
+                resp["overlay_ws"] = _open_diff_view(state, overlay, f"差分（履歴）: {d.name}")
+            return _json_resp(200, resp)
 
         if method == "POST" and path == "/api/history/trash":
             d = _history_dir(state, str(body.get("path") or ""))

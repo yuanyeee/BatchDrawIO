@@ -337,6 +337,26 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         else:
             self.assertEqual(st, 501)
 
+    def test_history_diff_restores_tables_and_view(self) -> None:
+        self._json("POST", "/api/load-sample?ws=rd", {"sample": "aauto"})
+        self._json("POST", "/api/load-sample?ws=rd", {"sample": "aauto"})
+        orig = self._json("POST", "/api/diff?ws=rd", {"old": {"mode": "previous"}, "new": {"mode": "current"}})
+        d = Path(orig["report_files"]["out_dir"])
+        self.assertTrue((d / "diff_ir.json").is_file())
+
+        back = self._json("POST", "/api/history/diff", {"path": str(d)})
+        self.assertEqual(back["summary"], orig["summary"])
+        self.assertEqual((back["mode"], back["restored_from"]), ("same", d.name))
+        self.assertIn("drawio_download", back["report_files"])
+        nested = self._json("GET", f"/api/graph/nested?ws={back['overlay_ws']}")  # the colored view reopens
+        self.assertEqual({n["metadata"]["diff_status"] for n in nested["nodes"]}, {"same"})
+
+        # A diff saved before the overlay file existed still restores its tables, without a view
+        (d / "diff_ir.json").unlink()
+        old_style = self._json("POST", "/api/history/diff", {"path": str(d)})
+        self.assertNotIn("overlay_ws", old_style)
+        self.assertEqual(old_style["summary"], orig["summary"])
+
     def test_diff_overlay_l1_edges_carry_diff_status(self) -> None:
         from batchdrawio.gui.api import _build_l1_payload
         from batchdrawio.diff import build_diff_overlay, compare_graphs
