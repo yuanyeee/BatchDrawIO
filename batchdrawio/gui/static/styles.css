@@ -386,3 +386,5 @@ mark.diff-new { background: #d5f5e3; color: #145a32; padding: 0 1px; }
 .tree-tag.tag-diff-removed { background: #fadbd8; color: #922b21; }
 .tree-tag.tag-diff-changed { background: #fdebd0; color: #873600; }
 .tree-tag.tag-diff-moved { background: #d6eaf8; color: #154360; }
+
+.nowrap { white-space: nowrap; }

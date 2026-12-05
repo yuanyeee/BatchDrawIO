@@ -83,7 +83,7 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         html_text = idx_bytes.decode("utf-8")
         self.assertNotIn("https://", html_text)
         self.assertNotIn("http://", html_text)
-        self.assertIn("5. 使い方・ガイド", html_text)
+        self.assertIn("6. 使い方・ガイド", html_text)
 
         for asset in ("/styles.css", "/app.js", "/svg_viewer.js"):
             st_a, _, _ = self._req("GET", asset, token=None)
@@ -269,6 +269,73 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
             self.assertEqual(st, 202)
             self.assertEqual(Path(sub["out_dir"]).parent, Path(chosen))
             self.assertTrue(_re.match(r"^\d{8}_\d{6}_", Path(sub["out_dir"]).name))
+
+    def test_output_history_manifest_list_load_compare_trash(self) -> None:
+        import subprocess as _sp
+
+        from batchdrawio.gui import api as api_mod
+
+        src = REPO_ROOT / "samples" / "jp1_sample.ajs"
+        runs = []
+        for _ in range(2):
+            start = self._json("POST", "/api/convert?ws=hist", {"source": "jp1", "input": str(src), "emit_mermaid": False})
+            for _ in range(100):
+                if self._json("GET", f"/api/jobs/{start['job_id']}")["status"] != "running":
+                    break
+                time.sleep(0.05)
+            runs.append(Path(start["out_dir"]))
+
+        # Each run records what produced it, including the input's hash
+        m = json.loads((runs[0] / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual((m["kind"], m["status"]), ("run", "done"))
+        self.assertEqual(m["inputs"][0]["sha256"], __import__("hashlib").sha256(src.read_bytes()).hexdigest())
+        self.assertEqual(m["summary"]["nets"], 2)
+        self.assertIn("ir.json", m["entries"])
+
+        hist = self._json("GET", "/api/history")
+        by_path = {it["path"]: it for it in hist["items"]}
+        for r in runs:
+            it = by_path[str(r)]
+            self.assertFalse(it["legacy"])
+            self.assertTrue(it["has_ir"])
+            self.assertIn("ir.json", [f["name"] for f in it["main_files"]])
+        legacy = Path(hist["root"]) / "run_abc123"
+        legacy.mkdir()
+        legacy_it = {it["name"]: it for it in self._json("GET", "/api/history")["items"]}["run_abc123"]
+        self.assertEqual((legacy_it["legacy"], legacy_it["kind"]), (True, "run"))
+
+        # Reopen a past run in the explorer, and compare two runs (labels are the folder names)
+        loaded = self._json("POST", "/api/history/load?ws=hist2", {"path": str(runs[0])})
+        self.assertEqual(loaded["summary"]["source_label"], f"履歴: {runs[0].name}")
+        side = lambda r: {"mode": "file", "source": "ir", "input": str(r / "ir.json"), "label": r.name}  # noqa: E731
+        diff = self._json("POST", "/api/diff?ws=hist", {"old": side(runs[0]), "new": side(runs[1])})
+        self.assertEqual((diff["mode"], diff["summary"]["changed_nodes_count"]), ("same", 0))
+        dm = json.loads((Path(diff["report_files"]["out_dir"]) / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual([i["label"] for i in dm["inputs"]], [f"Old: {runs[0].name}", f"New: {runs[1].name}"])
+
+        # Only real folders directly in the output root are accepted
+        with tempfile.TemporaryDirectory() as outside:
+            st, _, _ = self._req("POST", "/api/history/load", {"path": outside})
+            self.assertEqual(st, 400)
+            st, _, _ = self._req("POST", "/api/history/trash", {"path": outside})
+            self.assertEqual(st, 400)
+
+        # Trash goes to the recycle bin with the path passed via the environment (not run for real here)
+        calls = []
+        real_run = api_mod.subprocess.run
+        api_mod.subprocess.run = lambda args, **kw: calls.append((args, kw)) or _sp.CompletedProcess(args, 0, "", "")
+        try:
+            st, _, raw = self._req("POST", "/api/history/trash", {"path": str(legacy)})
+        finally:
+            api_mod.subprocess.run = real_run
+        if __import__("sys").platform.startswith("win"):
+            self.assertEqual(st, 200, raw)
+            args, kw = calls[0]
+            self.assertIn("SendToRecycleBin", args[-1])
+            self.assertNotIn(str(legacy), args[-1])
+            self.assertEqual(kw["env"]["BDI_TRASH_PATH"], str(legacy.resolve()))
+        else:
+            self.assertEqual(st, 501)
 
     def test_diff_overlay_l1_edges_carry_diff_status(self) -> None:
         from batchdrawio.gui.api import _build_l1_payload

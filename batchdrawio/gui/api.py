@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import csv
+import hashlib
 import io
 import json
 import math
@@ -22,7 +23,7 @@ from urllib.parse import quote
 from batchdrawio import __version__
 from batchdrawio.diff import build_diff_overlay, compare_graphs, load_id_map, write_diff_report
 from batchdrawio.encoding_utils import read_text_safe
-from batchdrawio.gui.state import GuiState
+from batchdrawio.gui.state import GuiState, _is_junction
 from batchdrawio.ir import EdgeType, JobEdge, JobGraph, JobNode, LEAF_NODE_TYPES, NodeType
 from batchdrawio.layout import (
     DEFAULT_NODE_HEIGHT,
@@ -930,6 +931,110 @@ _OUTPUT_NAMES = {
 }
 
 
+MANIFEST_NAME = "manifest.json"
+# Main files offered as one-click downloads in the output history (only those that exist are listed).
+_HISTORY_MAIN_FILES = (
+    "drawio/nested_overview.drawio", "drawio/all_in_one.drawio", "diff_overview.drawio", "ir.json", "ledger.csv",
+    "diff_changes.csv", "diff_report.md", "jp1_da/da_definitions.xlsx", "mermaid/INDEX.md",
+)
+_LEGACY_KIND_RE = re.compile(r"(?:^|_)(run|diff|da)_[0-9a-f]{4,6}$")
+
+
+def _input_ref(raw: Optional[str], label: str = "") -> dict[str, Any]:
+    """Describe an input of a run: path, size and SHA-256 (to tell a re-run from a new generation)."""
+    if not raw:
+        return {"label": label}
+    p = Path(str(raw))
+    ref: dict[str, Any] = {"label": label or p.name, "path": str(p)}
+    try:
+        h = hashlib.sha256()
+        with p.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        ref.update(sha256=h.hexdigest(), size=p.stat().st_size)
+    except OSError:
+        pass  # input moved or unreadable: keep the label/path only
+    return ref
+
+
+def _write_manifest(out_dir: Path, kind: str, inputs: list[dict[str, Any]], options: dict[str, Any],
+                    summary: dict[str, Any], status: str = "done") -> None:
+    """Record what produced an output folder, so the output history can list and reuse it."""
+    data = {
+        "version": 1,
+        "kind": kind,
+        "status": status,
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "tool_version": __version__,
+        "inputs": inputs,
+        "options": options,
+        "summary": summary,
+        "entries": sorted(p.name for p in out_dir.iterdir() if p.name != MANIFEST_NAME),
+    }
+    (out_dir / MANIFEST_NAME).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _history_entry(d: Path) -> dict[str, Any]:
+    main = [{"name": n, "path": str(d / n)} for n in _HISTORY_MAIN_FILES if (d / n).is_file()]
+    entry: dict[str, Any] = {
+        "name": d.name,
+        "path": str(d),
+        "has_ir": (d / "ir.json").is_file(),
+        "main_files": main,
+    }
+    try:
+        m = json.loads((d / MANIFEST_NAME).read_text(encoding="utf-8"))
+        entry.update(
+            legacy=False,
+            kind=m.get("kind", ""),
+            status=m.get("status", ""),
+            created_at=m.get("created_at", ""),
+            inputs=m.get("inputs") or [],
+            options=m.get("options") or {},
+            summary=m.get("summary") or {},
+        )
+    except (OSError, ValueError):
+        legacy = _LEGACY_KIND_RE.search(d.name)
+        entry.update(
+            legacy=True,
+            kind=legacy.group(1) if legacy else "",
+            status="",
+            created_at=time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(d.stat().st_mtime)),
+            inputs=[],
+            options={},
+            summary={},
+        )
+    return entry
+
+
+def _history_dir(state: GuiState, raw: str) -> Path:
+    """An output-history folder named by the client: must be a real folder directly in the output root."""
+    p = Path(raw)
+    if not raw or p.is_symlink() or not p.is_dir() or _is_junction(p):
+        raise ValueError(f"出力履歴のフォルダが見つかりません: {raw}")
+    rp = p.resolve()
+    if rp.parent != state.default_out_dir:
+        raise ValueError(f"出力履歴のフォルダではありません: {raw}")
+    return rp
+
+
+def _send_to_recycle_bin(target: Path) -> None:
+    """Move a folder to the Windows recycle bin, so a mistaken delete can be undone."""
+    # The path goes in through the environment, never into the command text.
+    env = dict(os.environ, BDI_TRASH_PATH=str(target))
+    cmd = (
+        "Add-Type -AssemblyName Microsoft.VisualBasic; "
+        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
+        "$env:BDI_TRASH_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin')"
+    )
+    res = subprocess.run(
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    if res.returncode != 0:
+        raise RuntimeError(f"ごみ箱へ移動できませんでした: {res.stderr.strip()[:300]}")
+
+
 class OutputDirInUse(Exception):
     """The chosen output folder already holds results of the same kind."""
 
@@ -1167,6 +1272,32 @@ def handle_api(
                     job.status = "error"
                     job.error = str(exc)
                     job.logs.append(f"[エラー] {exc}")
+                try:
+                    s = job.summary or {}
+                    by_type = s.get("nodes_by_type") or {}
+                    _write_manifest(
+                        out_dir,
+                        "run",
+                        [
+                            _input_ref(input_path, f"{source}: {Path(input_path).name}"),
+                            *([_input_ref(body["jobs"], "ジョブCSV")] if body.get("jobs") else []),
+                            *([_input_ref(body["mapping"], "カラムマッピング")] if body.get("mapping") else []),
+                        ],
+                        {k: body.get(k) for k in (
+                            "source", "sheet", "encoding", "split_by", "hide_recovery", "include_old_master",
+                            "emit_drawio", "emit_mermaid", "emit_da", "emit_ledger", "emit_ir",
+                        ) if k in body},
+                        {
+                            "source_system": s.get("source_system", source),
+                            "nets": by_type.get("net", 0),
+                            "jobs": sum(by_type.get(t, 0) for t in ("job", "condition", "recovery")),
+                            "edges": s.get("total_edges", 0),
+                            "error": job.error,
+                        },
+                        job.status,
+                    )
+                except OSError:
+                    job.logs.append("[警告] manifest.json を書き込めませんでした")
 
             threading.Thread(target=worker, daemon=True).start()
             return _json_resp(202, {"job_id": job.job_id, "out_dir": str(out_dir)})
@@ -1376,13 +1507,14 @@ def handle_api(
                     g, label, _ = _load_sample_graph(str(side.get("sample") or "aauto"), state)
                     return g, label
                 input_path = str(side.get("input") or "")
+                side_label = str(side.get("label") or "") or Path(input_path).name
                 return _parse_source(
                     source=str(side.get("source") or "ir"),
                     input_path=input_path,
                     jobs_path=side.get("jobs"),
                     sheet_name=side.get("sheet"),
                     encoding=str(side.get("encoding") or "auto"),
-                ), Path(input_path).name
+                ), side_label
 
             old_g, old_label = resolve_side(body.get("old") or {})
             new_g, new_label = resolve_side(body.get("new") or {})
@@ -1417,6 +1549,17 @@ def handle_api(
             if overlay_graph is not None:
                 page = write_diff_drawio(overlay_graph, out_dir)
                 resp["report_files"]["drawio_download"] = f"/api/download?path={quote(str(page))}"
+            sides = [body.get("old") or {}, body.get("new") or {}]
+            _write_manifest(
+                out_dir,
+                "diff",
+                [
+                    _input_ref(sd.get("input") if sd.get("mode", "file") == "file" else None, f"{role}: {lab}")
+                    for sd, role, lab in zip(sides, ("Old", "New"), (old_label, new_label))
+                ],
+                {"mode": result.mode, "id_map": body.get("id_map") or ""},
+                {"mode": result.mode, **resp["summary"]},
+            )
             return _json_resp(200, resp)
 
         if method == "GET" and path == "/api/da/preview":
@@ -1448,6 +1591,10 @@ def handle_api(
             )
             state.register_allowed_dir(out_dir)
             xlsx_p, csv_p = render_jp1_da(graph, out_dir)
+            _write_manifest(
+                out_dir, "da", [_input_ref(None, g_label)], {},
+                {"source_system": graph.source_system, "nets": len(graph.get_nets())},
+            )
             return _json_resp(200, {
                 "out_dir": str(out_dir),
                 "xlsx_path": str(xlsx_p),
@@ -1477,6 +1624,33 @@ def handle_api(
                 mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
             extra = {"Content-Disposition": f"attachment; filename*=UTF-8''{quote(target.name)}"}
             return 200, mime, target.read_bytes(), extra
+
+        if method == "GET" and path == "/api/history":
+            root = state.default_out_dir
+            items = [
+                _history_entry(d) for d in root.iterdir()
+                if d.is_dir() and not d.is_symlink() and not _is_junction(d)
+            ] if root.is_dir() else []
+            items.sort(key=lambda e: e["created_at"], reverse=True)
+            # shortcut: lists only the default output root, not folders the user chose; add a registry if needed
+            return _json_resp(200, {"root": str(root), "items": items})
+
+        if method == "POST" and path == "/api/history/load":
+            d = _history_dir(state, str(body.get("path") or ""))
+            ir_path = d / "ir.json"
+            if not ir_path.is_file():
+                raise ValueError("この出力には ir.json がないため、探索で開けません")
+            graph = JobGraph.from_json(read_text_safe(ir_path, encoding="utf-8"))
+            label = f"履歴: {d.name}"
+            state.set_graph(graph, label, ws)
+            return _json_resp(200, {"summary": _graph_summary_payload(graph, label)})
+
+        if method == "POST" and path == "/api/history/trash":
+            d = _history_dir(state, str(body.get("path") or ""))
+            if not sys.platform.startswith("win"):
+                return _json_resp(501, {"error": "ごみ箱への移動は Windows のみ対応しています"})
+            _send_to_recycle_bin(d)
+            return _json_resp(200, {"trashed": str(d)})
 
         if method == "POST" and path == "/api/open-folder":
             raw_path = str(body.get("path") or "")

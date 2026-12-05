@@ -17,7 +17,8 @@
       <button class="tab-btn" data-tab="explorer">2. トポロジー探索</button>
       <button class="tab-btn" data-tab="diff">3. 新旧Diff検証</button>
       <button class="tab-btn" data-tab="da">4. JP1 DA検証</button>
-      <button class="tab-btn" data-tab="guide">5. 使い方・ガイド</button>
+      <button class="tab-btn" data-tab="history">5. 出力履歴</button>
+      <button class="tab-btn" data-tab="guide">6. 使い方・ガイド</button>
     </nav>
     <div class="status-area">
       <span id="loadedBadge" class="badge badge-muted">データ未読込</span>
@@ -114,7 +115,7 @@
         <div class="card">
           <h2 class="card-title">Step 2. 出力形式とオプション</h2>
           <div class="form-group">
-            <label>出力先フォルダ（空欄時は一時ワークフォルダへ自動生成）</label>
+            <label>出力先フォルダ（空欄時は出力履歴フォルダに日時付きで作成）</label>
             <div class="path-row">
               <input type="text" id="convOutDir" placeholder="例: D:\Work\BatchOut" />
               <button type="button" class="btn btn-sm btn-outline browse-btn" data-target="convOutDir" data-mode="dir">フォルダ選択</button>
@@ -430,6 +431,30 @@
     </section>
 
     <!-- TAB 5: BUILT-IN GUIDE -->
+    <!-- TAB 5: OUTPUT HISTORY -->
+    <section id="tab-history" class="tab-panel">
+      <div class="card">
+        <div class="card-head-row">
+          <div>
+            <h2 class="card-title">出力履歴</h2>
+            <div class="muted">出力先: <code id="historyRoot"></code>（出力先を空欄にして実行した結果を一覧します）</div>
+          </div>
+          <div class="btn-group">
+            <input type="text" id="historyFilter" placeholder="入力ファイル名・フォルダ名で絞り込み" />
+            <select id="historyKind" class="select-sm">
+              <option value="">すべての種類</option>
+              <option value="run">変換</option>
+              <option value="diff">Diff</option>
+              <option value="da">DA出力</option>
+            </select>
+            <button id="historyRefreshBtn" class="btn btn-sm btn-outline">再読込</button>
+            <button id="historyCompareBtn" class="btn btn-sm btn-primary" disabled title="ir.json がある変換結果を2件選ぶと、古い方→新しい方で比較します">選択した2件を比較</button>
+          </div>
+        </div>
+        <div id="historyTableWrap" class="table-wrap mt-8"></div>
+      </div>
+    </section>
+
     <section id="tab-guide" class="tab-panel">
       <div class="card">
         <h2 class="card-title">BatchDrawIO 使い方・運用ガイド（アプリ内蔵版）</h2>

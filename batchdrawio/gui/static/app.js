@@ -155,6 +155,9 @@
     if (tabName === "diff") {
       refreshDiffWorkspaceOptions();
     }
+    if (tabName === "history") {
+      refreshHistory();
+    }
   }
 
   function updateLoadedBadge(summary) {
@@ -952,6 +955,14 @@
           mode: $("#diffCompareMode").value,
         }),
       });
+      showDiffResult(res);
+    } catch (err) {
+      alert("Diff実行エラー: " + err.message);
+    }
+  }
+
+  function showDiffResult(res) {
+    {
       LAST_DIFF = res;
       $("#diffResultArea").style.display = "block";
       const s = res.summary;
@@ -1004,8 +1015,116 @@
       }
       $$("#diffTabs [data-same-only]").forEach((b) => { b.style.display = res.mode === "same" ? "" : "none"; });
       renderDiffTable("removed_edges");
+    }
+  }
+
+  // OUTPUT HISTORY
+  let HISTORY_ITEMS = [];
+  const HISTORY_KIND = { run: "変換", diff: "Diff", da: "DA出力" };
+
+  async function refreshHistory() {
+    const wrap = $("#historyTableWrap");
+    try {
+      const res = await apiFetch("/api/history");
+      $("#historyRoot").textContent = res.root;
+      HISTORY_ITEMS = res.items || [];
     } catch (err) {
-      alert("Diff実行エラー: " + err.message);
+      wrap.innerHTML = `<div class="empty-hint">${escapeHtml(err.message)}</div>`;
+      return;
+    }
+    renderHistory();
+  }
+
+  function renderHistory() {
+    const q = $("#historyFilter").value.trim().toLowerCase();
+    const kind = $("#historyKind").value;
+    const rows = HISTORY_ITEMS.filter((it) => {
+      if (kind && it.kind !== kind) return false;
+      const hay = [it.name, ...(it.inputs || []).map((i) => `${i.label || ""} ${i.path || ""}`)].join(" ").toLowerCase();
+      return !q || hay.includes(q);
+    });
+    const wrap = $("#historyTableWrap");
+    if (!rows.length) {
+      wrap.innerHTML = '<div class="empty-hint">該当する出力はありません。</div>';
+      updateHistoryCompareBtn();
+      return;
+    }
+    const summaryText = (it) => {
+      const s = it.summary || {};
+      if (it.legacy) return '<span class="muted">旧形式（記録なし）</span>';
+      if (it.status === "error") return `<span class="tree-tag tag-diff-removed">エラー</span> ${escapeHtml(s.error || "")}`;
+      if (it.kind === "diff") {
+        return `${s.mode === "same" ? "世代比較" : "移行比較"}: 追加 ${s.added_nodes_count ?? 0} / 削除 ${s.removed_nodes_count ?? 0}` +
+          (s.mode === "same" ? ` / 変更 ${s.changed_nodes_count ?? 0} / 移動 ${s.moved_nodes_count ?? 0}` : "");
+      }
+      return `${escapeHtml(s.source_system || "")} ${s.nets ?? 0} Nets${s.jobs !== undefined ? ` / ${s.jobs} Jobs` : ""}`;
+    };
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th></th><th>日時</th><th>種類</th><th>入力</th><th>内容</th><th>ファイル</th><th>操作</th></tr></thead><tbody>${
+      rows.map((it) => {
+        const inputs = (it.inputs || []).map((i) => `<div title="${escapeHtml(i.path || "")}${i.sha256 ? `\nSHA-256: ${escapeHtml(i.sha256)}` : ""}">${escapeHtml(i.label || i.path || "")}</div>`).join("") ||
+          `<div class="muted">${escapeHtml(it.name)}</div>`;
+        const files = (it.main_files || []).map((f) => `<a class="out-pill" href="${downloadUrl(`/api/download?path=${encodeURIComponent(f.path)}`)}">${escapeHtml(f.name)}</a>`).join(" ");
+        return `<tr data-path="${escapeHtml(it.path)}">
+          <td><input type="checkbox" class="history-pick" ${it.has_ir ? "" : "disabled title=\"ir.json がないため比較できません\""} /></td>
+          <td>${escapeHtml((it.created_at || "").replace("T", " "))}</td>
+          <td>${escapeHtml(HISTORY_KIND[it.kind] || it.kind || "-")}</td>
+          <td>${inputs}</td>
+          <td>${summaryText(it)}</td>
+          <td>${files}</td>
+          <td class="nowrap">
+            <button class="btn btn-xs btn-outline" data-act="open">フォルダ</button>
+            <button class="btn btn-xs btn-outline" data-act="load" ${it.has_ir ? "" : "disabled"}>探索で開く</button>
+            <button class="btn btn-xs btn-outline" data-act="trash">ごみ箱へ</button>
+          </td>
+        </tr>`;
+      }).join("")
+    }</tbody></table>`;
+    $$("#historyTableWrap tr[data-path]").forEach((tr) => {
+      const p = tr.dataset.path;
+      tr.querySelector(".history-pick").addEventListener("change", updateHistoryCompareBtn);
+      tr.querySelectorAll("button[data-act]").forEach((b) => b.addEventListener("click", () => historyAction(b.dataset.act, p)));
+    });
+    updateHistoryCompareBtn();
+  }
+
+  function pickedHistory() {
+    return $$("#historyTableWrap .history-pick:checked").map((c) => HISTORY_ITEMS.find((it) => it.path === c.closest("tr").dataset.path));
+  }
+
+  function updateHistoryCompareBtn() {
+    $("#historyCompareBtn").disabled = pickedHistory().length !== 2;
+  }
+
+  async function historyAction(act, p) {
+    const item = HISTORY_ITEMS.find((it) => it.path === p);
+    try {
+      if (act === "open") {
+        await apiFetch("/api/open-folder", { method: "POST", body: JSON.stringify({ path: p }) });
+      } else if (act === "load") {
+        const res = await apiFetch("/api/history/load", { method: "POST", body: JSON.stringify({ path: p }) });
+        updateLoadedBadge(res.summary);
+        switchTab("explorer");
+        await refreshExplorerData();
+      } else if (act === "trash") {
+        if (!confirm(`次の出力フォルダをごみ箱に移動しますか？（ごみ箱から元に戻せます）\n\n${item ? item.name : p}`)) return;
+        await apiFetch("/api/history/trash", { method: "POST", body: JSON.stringify({ path: p }) });
+        await refreshHistory();
+      }
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
+  async function compareHistory() {
+    const [a, b] = pickedHistory().sort((x, y) => (x.created_at < y.created_at ? -1 : 1));  // older first
+    const side = (it) => ({ mode: "file", source: "ir", input: `${it.path}/ir.json`, label: it.name });
+    try {
+      const res = await apiFetch("/api/diff", { method: "POST", body: JSON.stringify({ old: side(a), new: side(b), mode: "auto" }) });
+      switchTab("diff");
+      showDiffResult(res);
+      refreshHistory();  // the diff itself is a new history entry
+    } catch (err) {
+      alert("比較エラー: " + err.message);
     }
   }
 
@@ -1368,6 +1487,10 @@
       if (f) await uploadBrowserFile(f, "#diffIdMapPath");
     });
     $("#runDiffBtn").addEventListener("click", runDiff);
+    $("#historyRefreshBtn").addEventListener("click", refreshHistory);
+    $("#historyCompareBtn").addEventListener("click", compareHistory);
+    $("#historyFilter").addEventListener("input", renderHistory);
+    $("#historyKind").addEventListener("change", renderHistory);
     $$("#diffTabs button").forEach((b) => b.addEventListener("click", () => renderDiffTable(b.dataset.diffview)));
 
     // DA controls
