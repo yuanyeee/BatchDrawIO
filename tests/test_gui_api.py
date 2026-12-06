@@ -333,7 +333,7 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
             args, kw = calls[0]
             self.assertIn("SendToRecycleBin", args[-1])
             self.assertNotIn(str(legacy), args[-1])
-            self.assertEqual(kw["env"]["BDI_TRASH_PATH"], str(legacy.resolve()))
+            self.assertEqual(kw["env"]["BDI_TRASH_PATHS"], str(legacy.resolve()))
         else:
             self.assertEqual(st, 501)
 
@@ -355,6 +355,8 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
 
         pinned = self._json("POST", "/api/history/meta", {"path": str(made["run_aaa111"]), "pinned": True, "memo": " 本番11月末版 "})
         self.assertEqual((pinned["pinned"], pinned["memo"]), (True, "本番11月末版"))
+        # a legacy folder is dated by its mtime: writing the memo must not make it "today"
+        self.assertAlmostEqual(made["run_aaa111"].stat().st_mtime, old_ts, delta=2)
         items = {it["name"]: it for it in self._json("GET", "/api/history")["items"]}
         self.assertEqual((items["run_aaa111"]["memo"], items["run_aaa111"]["pinned"]), ("本番11月末版", True))
         self.assertEqual((items["run_bbb222"]["memo"], items["run_bbb222"]["pinned"]), ("", False))
@@ -373,16 +375,19 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
 
         calls = []
         real_run = api_mod.subprocess.run
-        api_mod.subprocess.run = lambda args, **kw: calls.append(kw["env"]["BDI_TRASH_PATH"]) or _sp.CompletedProcess(args, 0, "", "")
+        api_mod.subprocess.run = lambda args, **kw: calls.append(kw["env"]["BDI_TRASH_PATHS"]) or _sp.CompletedProcess(args, 0, "", "")
         try:
-            st, _, raw = self._req("POST", "/api/history/cleanup", {"days": 90, "dry_run": False})
+            # only the confirmed paths are moved, in one PowerShell run; a path pinned since is skipped
+            confirmed = [str(made["run_bbb222"].resolve()), str(made["run_aaa111"].resolve())]
+            st, _, raw = self._req("POST", "/api/history/cleanup", {"days": 90, "dry_run": False, "paths": confirmed})
         finally:
             api_mod.subprocess.run = real_run
         if _sys.platform.startswith("win"):
             res = json.loads(raw.decode("utf-8"))
             self.assertEqual(st, 200)
-            self.assertIn("run_bbb222", res["trashed"])
-            self.assertNotIn(str(made["run_aaa111"].resolve()), calls)
+            self.assertEqual(res["trashed"], ["run_bbb222"])
+            self.assertEqual(res["skipped"], [str(made["run_aaa111"].resolve())])
+            self.assertEqual(calls, [str(made["run_bbb222"].resolve())])
         else:
             self.assertEqual(st, 501)
         for d in made.values():  # tidy: the recycle bin call was faked

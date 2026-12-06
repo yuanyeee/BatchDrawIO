@@ -985,16 +985,20 @@
       const dl = $("#diffDownloads");
       dl.innerHTML = "";
       if (res.report_files) {
-        const a1 = document.createElement("a");
-        a1.className = "out-pill";
-        a1.href = downloadUrl(res.report_files.md_download);
-        a1.textContent = "diff_report.md をダウンロード";
-        const a2 = document.createElement("a");
-        a2.className = "out-pill";
-        a2.href = downloadUrl(res.report_files.json_download);
-        a2.textContent = "diff_report.json";
-        dl.appendChild(a1);
-        dl.appendChild(a2);
+        if (res.report_files.md_download) {
+          const a1 = document.createElement("a");
+          a1.className = "out-pill";
+          a1.href = downloadUrl(res.report_files.md_download);
+          a1.textContent = "diff_report.md をダウンロード";
+          dl.appendChild(a1);
+        }
+        if (res.report_files.json_download) {
+          const a2 = document.createElement("a");
+          a2.className = "out-pill";
+          a2.href = downloadUrl(res.report_files.json_download);
+          a2.textContent = "diff_report.json";
+          dl.appendChild(a2);
+        }
         if (res.report_files.drawio_download) {
           const a4 = document.createElement("a");
           a4.className = "out-pill";
@@ -1138,7 +1142,27 @@
     }
   }
 
+  // Disable a button and show progress while a slow action runs (no double clicks).
+  async function withBusy(btn, busyText, fn) {
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = busyText;
+    try {
+      return await fn();
+    } finally {
+      btn.textContent = label;
+      btn.disabled = false;
+      updateHistoryCompareBtn();
+    }
+  }
+
   async function cleanupHistory() {
+    const btn = $("#historyCleanupBtn");
+    if (btn.disabled) return;
+    await withBusy(btn, "確認中…", () => cleanupHistoryRun(btn));
+  }
+
+  async function cleanupHistoryRun(btn) {
     const days = Number($("#historyCleanupDays").value);
     try {
       const plan = await apiFetch("/api/history/cleanup", { method: "POST", body: JSON.stringify({ days, dry_run: true }) });
@@ -1149,8 +1173,14 @@
       const names = plan.targets.slice(0, 15).map((t) => `・${t.name}`).join("\n");
       const more = plan.targets.length > 15 ? `\n…ほか ${plan.targets.length - 15} 件` : "";
       if (!confirm(`次の ${plan.targets.length} 件をごみ箱へ移動します（ごみ箱から元に戻せます）。\n\n${names}${more}`)) return;
-      const res = await apiFetch("/api/history/cleanup", { method: "POST", body: JSON.stringify({ days, dry_run: false }) });
-      alert(`${res.trashed.length} 件をごみ箱へ移動しました。${res.failed.length ? `\n移動できなかったもの: ${res.failed.map((f) => f.name).join(", ")}` : ""}`);
+      btn.textContent = "整理中…";
+      const res = await apiFetch("/api/history/cleanup", {
+        method: "POST",
+        body: JSON.stringify({ days, dry_run: false, paths: plan.targets.map((t) => t.path) }),  // exactly what was confirmed
+      });
+      alert(`${res.trashed.length} 件をごみ箱へ移動しました。` +
+        (res.failed.length ? `\n移動できなかったもの: ${res.failed.map((f) => f.name).join(", ")}` : "") +
+        (res.skipped && res.skipped.length ? `\n確認後にピン留めされた等で対象外になったもの: ${res.skipped.length} 件` : ""));
       await refreshHistory();
     } catch (err) {
       alert(err.message);
@@ -1158,6 +1188,12 @@
   }
 
   async function compareHistory() {
+    const btn = $("#historyCompareBtn");
+    if (btn.disabled) return;
+    await withBusy(btn, "比較中…", compareHistoryRun);
+  }
+
+  async function compareHistoryRun() {
     const [a, b] = pickedHistory().sort((x, y) => (x.created_at < y.created_at ? -1 : 1));  // older first
     const side = (it) => ({ mode: "file", source: "ir", input: `${it.path}/ir.json`, label: it.name });
     try {

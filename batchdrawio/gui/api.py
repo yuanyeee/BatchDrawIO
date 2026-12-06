@@ -1061,21 +1061,35 @@ def _history_dir(state: GuiState, raw: str) -> Path:
     return rp
 
 
-def _send_to_recycle_bin(target: Path) -> None:
-    """Move a folder to the Windows recycle bin, so a mistaken delete can be undone."""
-    # The path goes in through the environment, never into the command text.
-    env = dict(os.environ, BDI_TRASH_PATH=str(target))
+def _send_to_recycle_bin(targets: list[Path]) -> dict[str, str]:
+    """Move folders to the Windows recycle bin (undoable) in one PowerShell run.
+
+    Returns {path: error} for folders that could not be moved.
+    """
+    # Paths go in through the environment (one per line; Windows names cannot hold a newline),
+    # never into the command text.
+    env = dict(os.environ, BDI_TRASH_PATHS="\n".join(str(t) for t in targets))
     cmd = (
-        "Add-Type -AssemblyName Microsoft.VisualBasic; "
-        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory("
-        "$env:BDI_TRASH_PATH, 'OnlyErrorDialogs', 'SendToRecycleBin')"
+        "Add-Type -AssemblyName Microsoft.VisualBasic; $i = 0; "
+        "foreach ($p in ($env:BDI_TRASH_PATHS -split \"`n\")) { try { "
+        "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') "
+        "} catch { Write-Output (\"FAIL`t\" + $i + \"`t\" + $_.Exception.Message) }; $i++ }"
     )
     res = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
-        env=env, capture_output=True, text=True, timeout=120,
+        # Windows PowerShell 5.1 writes redirected output in the console code page ("oem"), not UTF-8.
+        env=env, capture_output=True, encoding="oem" if os.name == "nt" else "utf-8", errors="replace",
+        timeout=60 + 10 * len(targets),
     )
-    if res.returncode != 0:
-        raise RuntimeError(f"ごみ箱へ移動できませんでした: {res.stderr.strip()[:300]}")
+    failed: dict[str, str] = {}
+    for line in (res.stdout or "").splitlines():
+        # failures name the folder by position: a path echoed back could come out garbled
+        parts = line.split("\t", 2)
+        if len(parts) == 3 and parts[0] == "FAIL" and parts[1].isdigit() and int(parts[1]) < len(targets):
+            failed[str(targets[int(parts[1])])] = parts[2]
+    if res.returncode != 0 and not failed:
+        failed = {str(t): (res.stderr or "").strip()[:300] for t in targets}
+    return failed
 
 
 class OutputDirInUse(Exception):
@@ -1704,7 +1718,9 @@ def handle_api(
                 meta["memo"] = memo.strip()
             if "pinned" in body:
                 meta["pinned"] = bool(body.get("pinned"))
+            before = d.stat()
             (d / HISTORY_META_NAME).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.utime(d, ns=(before.st_atime_ns, before.st_mtime_ns))
             return _json_resp(200, {"path": str(d), **meta})
 
         if method == "POST" and path == "/api/history/cleanup":
@@ -1729,20 +1745,34 @@ def handle_api(
                 return _json_resp(200, {"dry_run": True, "days": days, "targets": listed})
             if not sys.platform.startswith("win"):
                 return _json_resp(501, {"error": "ごみ箱への移動は Windows のみ対応しています"})
-            trashed, failed = [], []
-            for e in listed:
-                try:
-                    _send_to_recycle_bin(_history_dir(state, e["path"]))
-                    trashed.append(e["name"])
-                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
-                    failed.append({"name": e["name"], "error": str(exc)})
-            return _json_resp(200, {"dry_run": False, "days": days, "trashed": trashed, "failed": failed})
+            # Move exactly what the user confirmed (the dry run's paths), and only those still eligible
+            # now (a row pinned in the meantime is skipped).
+            confirmed = body.get("paths")
+            if confirmed is not None:
+                if not isinstance(confirmed, list):
+                    raise ValueError("paths は一覧で指定してください")
+                wanted = {str(p) for p in confirmed}
+                skipped = sorted(wanted - {e["path"] for e in listed})
+                listed = [e for e in listed if e["path"] in wanted]
+            else:
+                skipped = []
+            if not listed:
+                return _json_resp(200, {"dry_run": False, "days": days, "trashed": [], "failed": [], "skipped": skipped})
+            try:
+                errors = _send_to_recycle_bin([_history_dir(state, e["path"]) for e in listed])
+            except (OSError, subprocess.SubprocessError) as exc:
+                errors = {e["path"]: str(exc) for e in listed}
+            failed = [{"name": e["name"], "error": errors[e["path"]]} for e in listed if e["path"] in errors]
+            trashed = [e["name"] for e in listed if e["path"] not in errors]
+            return _json_resp(200, {"dry_run": False, "days": days, "trashed": trashed, "failed": failed, "skipped": skipped})
 
         if method == "POST" and path == "/api/history/trash":
             d = _history_dir(state, str(body.get("path") or ""))
             if not sys.platform.startswith("win"):
                 return _json_resp(501, {"error": "ごみ箱への移動は Windows のみ対応しています"})
-            _send_to_recycle_bin(d)
+            errors = _send_to_recycle_bin([d])
+            if errors:
+                raise RuntimeError(f"ごみ箱へ移動できませんでした: {next(iter(errors.values()))}")
             return _json_resp(200, {"trashed": str(d)})
 
         if method == "POST" and path == "/api/open-folder":
