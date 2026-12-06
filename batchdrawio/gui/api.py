@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import datetime
 import csv
 import hashlib
 import io
@@ -974,6 +975,25 @@ def _write_manifest(out_dir: Path, kind: str, inputs: list[dict[str, Any]], opti
     (out_dir / MANIFEST_NAME).write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+HISTORY_META_NAME = "history_meta.json"  # user memo / pin, kept inside the folder so it moves with it
+_MEMO_MAX = 500
+
+
+def _read_history_meta(d: Path) -> dict[str, Any]:
+    try:
+        m = json.loads((d / HISTORY_META_NAME).read_text(encoding="utf-8"))
+        return {"memo": str(m.get("memo") or "")[:_MEMO_MAX], "pinned": bool(m.get("pinned"))}
+    except (OSError, ValueError, AttributeError):
+        return {"memo": "", "pinned": False}
+
+
+def _history_age_days(entry: dict[str, Any], now: datetime.datetime) -> float:
+    try:
+        return (now - datetime.datetime.fromisoformat(entry["created_at"])).total_seconds() / 86400
+    except (KeyError, TypeError, ValueError):
+        return 0.0  # unknown date: never treated as old
+
+
 def _history_entry(d: Path) -> dict[str, Any]:
     main = [{"name": n, "path": str(d / n)} for n in _HISTORY_MAIN_FILES if (d / n).is_file()]
     entry: dict[str, Any] = {
@@ -981,6 +1001,7 @@ def _history_entry(d: Path) -> dict[str, Any]:
         "path": str(d),
         "has_ir": (d / "ir.json").is_file(),
         "main_files": main,
+        **_read_history_meta(d),
     }
     try:
         m = json.loads((d / MANIFEST_NAME).read_text(encoding="utf-8"))
@@ -1672,6 +1693,50 @@ def handle_api(
                 overlay = JobGraph.from_json(overlay_file.read_text(encoding="utf-8"))
                 resp["overlay_ws"] = _open_diff_view(state, overlay, f"差分（履歴）: {d.name}")
             return _json_resp(200, resp)
+
+        if method == "POST" and path == "/api/history/meta":
+            d = _history_dir(state, str(body.get("path") or ""))
+            meta = _read_history_meta(d)
+            if "memo" in body:
+                memo = body.get("memo")
+                if not isinstance(memo, str) or len(memo) > _MEMO_MAX:
+                    raise ValueError(f"メモは{_MEMO_MAX}文字以内の文字列にしてください")
+                meta["memo"] = memo.strip()
+            if "pinned" in body:
+                meta["pinned"] = bool(body.get("pinned"))
+            (d / HISTORY_META_NAME).write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+            return _json_resp(200, {"path": str(d), **meta})
+
+        if method == "POST" and path == "/api/history/cleanup":
+            # Old, unpinned outputs go to the recycle bin. dry_run (the default) only lists them.
+            try:
+                days = int(body.get("days", 90))
+            except (TypeError, ValueError):
+                days = -1
+            if days < 1:
+                raise ValueError("日数は1以上の整数で指定してください")
+            root = state.default_out_dir
+            now = datetime.datetime.now()
+            targets = [
+                e for e in (
+                    _history_entry(d) for d in (root.iterdir() if root.is_dir() else [])
+                    if d.is_dir() and not d.is_symlink() and not _is_junction(d)
+                )
+                if not e["pinned"] and _history_age_days(e, now) > days
+            ]
+            listed = [{"name": e["name"], "path": e["path"], "created_at": e["created_at"]} for e in targets]
+            if body.get("dry_run", True) is not False:
+                return _json_resp(200, {"dry_run": True, "days": days, "targets": listed})
+            if not sys.platform.startswith("win"):
+                return _json_resp(501, {"error": "ごみ箱への移動は Windows のみ対応しています"})
+            trashed, failed = [], []
+            for e in listed:
+                try:
+                    _send_to_recycle_bin(_history_dir(state, e["path"]))
+                    trashed.append(e["name"])
+                except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+                    failed.append({"name": e["name"], "error": str(exc)})
+            return _json_resp(200, {"dry_run": False, "days": days, "trashed": trashed, "failed": failed})
 
         if method == "POST" and path == "/api/history/trash":
             d = _history_dir(state, str(body.get("path") or ""))

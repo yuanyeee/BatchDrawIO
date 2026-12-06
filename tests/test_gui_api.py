@@ -337,6 +337,57 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         else:
             self.assertEqual(st, 501)
 
+    def test_history_memo_pin_and_cleanup(self) -> None:
+        import subprocess as _sp
+        import sys as _sys
+
+        from batchdrawio.gui import api as api_mod
+
+        root = Path(self._json("GET", "/api/history")["root"])
+        old_ts = time.time() - 200 * 24 * 3600
+        made = {}
+        for name in ("run_aaa111", "run_bbb222", "run_ccc333"):
+            made[name] = root / name
+            made[name].mkdir()
+        os.utime(made["run_aaa111"], (old_ts, old_ts))  # old, will be pinned
+        os.utime(made["run_bbb222"], (old_ts, old_ts))  # old, not pinned -> cleanup target
+        # run_ccc333 is new: never a target
+
+        pinned = self._json("POST", "/api/history/meta", {"path": str(made["run_aaa111"]), "pinned": True, "memo": " 本番11月末版 "})
+        self.assertEqual((pinned["pinned"], pinned["memo"]), (True, "本番11月末版"))
+        items = {it["name"]: it for it in self._json("GET", "/api/history")["items"]}
+        self.assertEqual((items["run_aaa111"]["memo"], items["run_aaa111"]["pinned"]), ("本番11月末版", True))
+        self.assertEqual((items["run_bbb222"]["memo"], items["run_bbb222"]["pinned"]), ("", False))
+        st, _, _ = self._req("POST", "/api/history/meta", {"path": str(made["run_bbb222"]), "memo": "x" * 501})
+        self.assertEqual(st, 400)
+        st, _, _ = self._req("POST", "/api/history/cleanup", {"days": 0})
+        self.assertEqual(st, 400)
+
+        plan = self._json("POST", "/api/history/cleanup", {"days": 90})  # dry run by default
+        self.assertTrue(plan["dry_run"])
+        names = {t["name"] for t in plan["targets"]}
+        self.assertIn("run_bbb222", names)
+        self.assertNotIn("run_aaa111", names)  # pinned
+        self.assertNotIn("run_ccc333", names)  # recent
+        self.assertTrue(made["run_bbb222"].exists())  # dry run moves nothing
+
+        calls = []
+        real_run = api_mod.subprocess.run
+        api_mod.subprocess.run = lambda args, **kw: calls.append(kw["env"]["BDI_TRASH_PATH"]) or _sp.CompletedProcess(args, 0, "", "")
+        try:
+            st, _, raw = self._req("POST", "/api/history/cleanup", {"days": 90, "dry_run": False})
+        finally:
+            api_mod.subprocess.run = real_run
+        if _sys.platform.startswith("win"):
+            res = json.loads(raw.decode("utf-8"))
+            self.assertEqual(st, 200)
+            self.assertIn("run_bbb222", res["trashed"])
+            self.assertNotIn(str(made["run_aaa111"].resolve()), calls)
+        else:
+            self.assertEqual(st, 501)
+        for d in made.values():  # tidy: the recycle bin call was faked
+            __import__("shutil").rmtree(d, ignore_errors=True)
+
     def test_history_diff_restores_tables_and_view(self) -> None:
         self._json("POST", "/api/load-sample?ws=rd", {"sample": "aauto"})
         self._json("POST", "/api/load-sample?ws=rd", {"sample": "aauto"})

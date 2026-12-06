@@ -1042,9 +1042,11 @@
   function renderHistory() {
     const q = $("#historyFilter").value.trim().toLowerCase();
     const kind = $("#historyKind").value;
+    const pinnedOnly = $("#historyPinnedOnly").checked;
     const rows = HISTORY_ITEMS.filter((it) => {
       if (kind && it.kind !== kind) return false;
-      const hay = [it.name, ...(it.inputs || []).map((i) => `${i.label || ""} ${i.path || ""}`)].join(" ").toLowerCase();
+      if (pinnedOnly && !it.pinned) return false;
+      const hay = [it.name, it.memo || "", ...(it.inputs || []).map((i) => `${i.label || ""} ${i.path || ""}`)].join(" ").toLowerCase();
       return !q || hay.includes(q);
     });
     const wrap = $("#historyTableWrap");
@@ -1063,19 +1065,21 @@
       }
       return `${escapeHtml(s.source_system || "")} ${s.nets ?? 0} Nets${s.jobs !== undefined ? ` / ${s.jobs} Jobs` : ""}`;
     };
-    wrap.innerHTML = `<table class="data-table"><thead><tr><th></th><th>日時</th><th>種類</th><th>入力</th><th>内容</th><th>ファイル</th><th>操作</th></tr></thead><tbody>${
+    wrap.innerHTML = `<table class="data-table"><thead><tr><th></th><th title="ピン留めした出力は整理の対象になりません">★</th><th>日時</th><th>種類</th><th>入力 / メモ</th><th>内容</th><th>ファイル</th><th>操作</th></tr></thead><tbody>${
       rows.map((it) => {
         const inputs = (it.inputs || []).map((i) => `<div title="${escapeHtml(i.path || "")}${i.sha256 ? `\nSHA-256: ${escapeHtml(i.sha256)}` : ""}">${escapeHtml(i.label || i.path || "")}</div>`).join("") ||
           `<div class="muted">${escapeHtml(it.name)}</div>`;
         const files = (it.main_files || []).map((f) => `<a class="out-pill" href="${downloadUrl(`/api/download?path=${encodeURIComponent(f.path)}`)}">${escapeHtml(f.name)}</a>`).join(" ");
         return `<tr data-path="${escapeHtml(it.path)}">
           <td><input type="checkbox" class="history-pick" ${it.has_ir ? "" : "disabled title=\"ir.json がないため比較できません\""} /></td>
+          <td><button class="btn-link history-pin" data-act="pin" title="${it.pinned ? "ピン留めを外す" : "ピン留め（整理の対象外にします）"}" aria-pressed="${it.pinned}">${it.pinned ? "★" : "☆"}</button></td>
           <td>${escapeHtml((it.created_at || "").replace("T", " "))}</td>
           <td>${escapeHtml(HISTORY_KIND[it.kind] || it.kind || "-")}</td>
-          <td>${inputs}</td>
+          <td>${inputs}${it.memo ? `<div class="history-memo">📝 ${escapeHtml(it.memo)}</div>` : ""}</td>
           <td>${summaryText(it)}</td>
           <td>${files}</td>
           <td class="nowrap">
+            <button class="btn btn-xs btn-outline" data-act="memo">メモ</button>
             <button class="btn btn-xs btn-outline" data-act="open">フォルダ</button>
             ${it.kind === "diff"
               ? '<button class="btn btn-xs btn-outline" data-act="diff">Diffで開く</button>'
@@ -1115,11 +1119,39 @@
         const res = await apiFetch("/api/history/diff", { method: "POST", body: JSON.stringify({ path: p }) });
         switchTab("diff");
         showDiffResult(res);
+      } else if (act === "pin") {
+        await apiFetch("/api/history/meta", { method: "POST", body: JSON.stringify({ path: p, pinned: !item.pinned }) });
+        await refreshHistory();
+      } else if (act === "memo") {
+        const memo = prompt("メモ（500文字まで。空にすると削除）", item.memo || "");
+        if (memo === null) return;
+        await apiFetch("/api/history/meta", { method: "POST", body: JSON.stringify({ path: p, memo }) });
+        await refreshHistory();
       } else if (act === "trash") {
+        if (item.pinned && !confirm("この出力はピン留めされています。それでもごみ箱へ移動しますか？")) return;
         if (!confirm(`次の出力フォルダをごみ箱に移動しますか？（ごみ箱から元に戻せます）\n\n${item ? item.name : p}`)) return;
         await apiFetch("/api/history/trash", { method: "POST", body: JSON.stringify({ path: p }) });
         await refreshHistory();
       }
+    } catch (err) {
+      alert(err.message);
+    }
+  }
+
+  async function cleanupHistory() {
+    const days = Number($("#historyCleanupDays").value);
+    try {
+      const plan = await apiFetch("/api/history/cleanup", { method: "POST", body: JSON.stringify({ days, dry_run: true }) });
+      if (!plan.targets.length) {
+        alert(`${days}日より前の、ピン留めしていない出力はありません。`);
+        return;
+      }
+      const names = plan.targets.slice(0, 15).map((t) => `・${t.name}`).join("\n");
+      const more = plan.targets.length > 15 ? `\n…ほか ${plan.targets.length - 15} 件` : "";
+      if (!confirm(`次の ${plan.targets.length} 件をごみ箱へ移動します（ごみ箱から元に戻せます）。\n\n${names}${more}`)) return;
+      const res = await apiFetch("/api/history/cleanup", { method: "POST", body: JSON.stringify({ days, dry_run: false }) });
+      alert(`${res.trashed.length} 件をごみ箱へ移動しました。${res.failed.length ? `\n移動できなかったもの: ${res.failed.map((f) => f.name).join(", ")}` : ""}`);
+      await refreshHistory();
     } catch (err) {
       alert(err.message);
     }
@@ -1501,6 +1533,8 @@
     $("#historyCompareBtn").addEventListener("click", compareHistory);
     $("#historyFilter").addEventListener("input", renderHistory);
     $("#historyKind").addEventListener("change", renderHistory);
+    $("#historyPinnedOnly").addEventListener("change", renderHistory);
+    $("#historyCleanupBtn").addEventListener("click", cleanupHistory);
     $$("#diffTabs button").forEach((b) => b.addEventListener("click", () => renderDiffTable(b.dataset.diffview)));
 
     // DA controls

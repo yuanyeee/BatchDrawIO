@@ -448,11 +448,19 @@
               <option value="diff">Diff</option>
               <option value="da">DA出力</option>
             </select>
+            <label class="inline-chk"><input type="checkbox" id="historyPinnedOnly" /> ピン留めのみ</label>
             <button id="historyRefreshBtn" class="btn btn-sm btn-outline">再読込</button>
             <button id="historyCompareBtn" class="btn btn-sm btn-primary" disabled title="ir.json がある変換結果を2件選ぶと、古い方→新しい方で比較します">選択した2件を比較</button>
           </div>
         </div>
         <div id="historyTableWrap" class="table-wrap mt-8"></div>
+        <div class="row-2 mt-12">
+          <div class="muted">古い出力の整理: ピン留めしていない出力のうち、指定日数より前のものをまとめてごみ箱へ移動します（実行前に対象を確認します）。</div>
+          <div class="btn-group flex-end">
+            <input type="number" id="historyCleanupDays" min="1" value="90" style="width:80px;" /> <span>日より前</span>
+            <button id="historyCleanupBtn" class="btn btn-sm btn-outline">古い出力を整理…</button>
+          </div>
+        </div>
       </div>
     </section>
 
