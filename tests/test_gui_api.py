@@ -393,6 +393,26 @@ class TestBatchDrawIOGuiApi(unittest.TestCase):
         for d in made.values():  # tidy: the recycle bin call was faked
             __import__("shutil").rmtree(d, ignore_errors=True)
 
+    def test_recycle_bin_batch_rejects_split_paths_and_forged_lines(self) -> None:
+        import subprocess as _sp
+
+        from batchdrawio.gui import api as api_mod
+
+        calls = []
+        real_run = api_mod.subprocess.run
+        # a message that tries to forge a second record, plus a repeat for index 0
+        out = "FAIL\t0\tboom\nFAIL\t0\tlater\nFAIL\t9\tout of range\n"
+        api_mod.subprocess.run = lambda args, **kw: calls.append(kw) or _sp.CompletedProcess(args, 0, out, "")
+        try:
+            with self.assertRaises(ValueError):  # a newline would split one path into several in PowerShell
+                api_mod._send_to_recycle_bin([Path("C:/a\nC:/b")])
+            self.assertEqual(calls, [])  # refused before PowerShell runs
+            failed = api_mod._send_to_recycle_bin([Path("C:/x"), Path("C:/y")])
+        finally:
+            api_mod.subprocess.run = real_run
+        self.assertEqual(failed, {str(Path("C:/x")): "boom"})
+        self.assertEqual(calls[0]["env"]["BDI_TRASH_PATHS"], "\n".join([str(Path("C:/x")), str(Path("C:/y"))]))  # data only, via env
+
     def test_history_diff_restores_tables_and_view(self) -> None:
         self._json("POST", "/api/load-sample?ws=rd", {"sample": "aauto"})
         self._json("POST", "/api/load-sample?ws=rd", {"sample": "aauto"})

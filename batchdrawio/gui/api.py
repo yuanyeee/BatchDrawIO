@@ -1068,12 +1068,15 @@ def _send_to_recycle_bin(targets: list[Path]) -> dict[str, str]:
     """
     # Paths go in through the environment (one per line; Windows names cannot hold a newline),
     # never into the command text.
+    # A control character would let one path split into several inside PowerShell: refuse outright.
+    if any(ord(c) < 32 for t in targets for c in str(t)):
+        raise ValueError("パスに制御文字が含まれているため、ごみ箱へ移動できません")
     env = dict(os.environ, BDI_TRASH_PATHS="\n".join(str(t) for t in targets))
     cmd = (
         "Add-Type -AssemblyName Microsoft.VisualBasic; $i = 0; "
         "foreach ($p in ($env:BDI_TRASH_PATHS -split \"`n\")) { try { "
         "[Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory($p, 'OnlyErrorDialogs', 'SendToRecycleBin') "
-        "} catch { Write-Output (\"FAIL`t\" + $i + \"`t\" + $_.Exception.Message) }; $i++ }"
+        "} catch { Write-Output (\"FAIL`t\" + $i + \"`t\" + ($_.Exception.Message -replace \"[`r`n`t]\", ' ')) }; $i++ }"
     )
     res = subprocess.run(
         ["powershell", "-NoProfile", "-NonInteractive", "-Command", cmd],
@@ -1086,7 +1089,7 @@ def _send_to_recycle_bin(targets: list[Path]) -> dict[str, str]:
         # failures name the folder by position: a path echoed back could come out garbled
         parts = line.split("\t", 2)
         if len(parts) == 3 and parts[0] == "FAIL" and parts[1].isdigit() and int(parts[1]) < len(targets):
-            failed[str(targets[int(parts[1])])] = parts[2]
+            failed.setdefault(str(targets[int(parts[1])]), parts[2])  # first report per folder wins
     if res.returncode != 0 and not failed:
         failed = {str(t): (res.stderr or "").strip()[:300] for t in targets}
     return failed
